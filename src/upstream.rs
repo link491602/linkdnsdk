@@ -478,6 +478,11 @@ impl Group {
         self.members.first().and_then(|m| m.ecs)
     }
 
+    /// The socks5 endpoint every member dials through (`None` = direct).
+    pub fn socks5(&self) -> Option<&str> {
+        self.members.first().and_then(|m| m.socks5.as_deref())
+    }
+
     pub async fn query(&self, req: &Message) -> Result<(Message, String), String> {
         // A member that answered `SERVFAIL` is kept here so the caller still gets
         // *something* when nobody has a real answer, but it never ends the race

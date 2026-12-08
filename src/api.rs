@@ -270,21 +270,30 @@ async fn route(
             }
         }
         ("GET", "/api/upstreams") => ("200 OK", "application/json", upstreams_json(engine)),
-        // ECS of the `foreign_ecs` group. Lives in `state/ecs.txt` rather than
+        // SOCKS5 / ECS of the foreign groups. Kept in `state/*.txt` rather than
         // `config.toml` so a redeploy (`install.sh` overwrites the config) keeps
         // whatever the operator typed here.
-        ("GET", "/api/ecs") => (
+        ("GET", "/api/group-settings") => (
             "200 OK",
             "application/json",
-            json!({"ecs": engine.ecs(), "file": engine.ecs_file().display().to_string()})
-                .to_string()
-                .into_bytes(),
+            json!({
+                "socks5": engine.socks5(),
+                "ecs": engine.ecs(),
+                "files": {
+                    "socks5": engine.settings_file("socks5").display().to_string(),
+                    "ecs": engine.settings_file("ecs").display().to_string(),
+                },
+            })
+            .to_string()
+            .into_bytes(),
         ),
-        ("POST", "/api/ecs") => match set_ecs(engine, body) {
+        ("POST", "/api/group-settings") => match set_group_settings(engine, body) {
             Ok(()) => (
                 "200 OK",
                 "application/json",
-                json!({"ecs": engine.ecs()}).to_string().into_bytes(),
+                json!({"socks5": engine.socks5(), "ecs": engine.ecs()})
+                    .to_string()
+                    .into_bytes(),
             ),
             Err(e) => (
                 "400 Bad Request",
@@ -733,7 +742,11 @@ async fn update_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, Stri
     if files.is_empty() {
         return Err("该规则集没有本地文件路径".into());
     }
-    let bytes = download(&url, &engine.cfg.upstream.foreign.socks5).await?;
+    // Use the *live* socks5, not the `config.toml` baseline: if the operator
+    // changed the proxy port in the panel, rule downloads must follow it or the
+    // update button silently stops working.
+    let socks5 = engine.socks5();
+    let bytes = download(&url, &socks5).await?;
     let dir = std::path::Path::new(&cfg.dir);
     let mut count = 0usize;
     for rel in &files {
@@ -1110,18 +1123,24 @@ fn edit_upstreams(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
     engine.set_group_addrs(group, addrs)
 }
 
-/// `POST /api/ecs` — accepts `{"ecs":"240e::/20"}` or a bare text body.
+/// `POST /api/group-settings` — `{"socks5":"127.0.0.1:7887","ecs":"240e:0:0:1::1"}`.
 ///
-/// The value is the *address* placed in the EDNS option; the prefix length is
-/// fixed at /24 (v4) or /56 (v6) by `dnsmsg::add_ecs`. An empty string is legal
-/// and means "send plain queries, no ECS option".
-fn set_ecs(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
-    let value = match serde_json::from_slice::<Value>(body) {
-        Ok(v) => v.get("ecs").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-        // Not JSON: treat the raw body as the value.
-        Err(_) => String::from_utf8_lossy(body).to_string(),
+/// A **missing key keeps the current value**; an empty string clears it. The
+/// panel always sends both, but a partial update must not silently wipe the
+/// field it did not mention — that is exactly how a script would lose the proxy.
+/// Both values are validated before either is applied, so a typo in one box
+/// cannot half-apply the other.
+fn set_group_settings(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let pick = |key: &str, current: String| -> String {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or(current)
     };
-    engine.set_ecs(&value)
+    let socks5 = pick("socks5", engine.socks5());
+    let ecs = pick("ecs", engine.ecs());
+    engine.set_group_settings(&socks5, &ecs)
 }
 
 #[cfg(test)]

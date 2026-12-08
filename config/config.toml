@@ -88,6 +88,9 @@ addrs = [
 [upstream.foreign]
 concurrent = 2
 timeout_ms = 3000
+# 建议改在 WebUI「诊断 → 上游 → SOCKS5」里填，不要改这里：install.sh 每次部署
+# 都会用仓库里的这份 config.toml 覆盖 $DST/config/。WebUI 存 state/socks5.txt，
+# 安装脚本不碰它，启动时优先于这里的值。留空 = 直连（境外 DoH 会直接连不上）。
 socks5 = "127.0.0.1:7887"
 # 与 sub_config/forward_nocn.yaml 的 foreign 组逐条对齐（aliapi, concurrent 2）：
 #   1.1.1.1 + 8.8.8.8，仅此两条。原配置里没有 dns.google。

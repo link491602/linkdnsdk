@@ -6,29 +6,36 @@
 
 ## 0.1.14（2026-12-09）
 
-**ECS 变成面板里可以填的输入框。** 只有 `foreign_ecs` 一个组受影响，且只在有人
-点「保存」时才重建该组；DNS 查询热路径、分流语义、缓存、并发竞速一行未动。
+**SOCKS5 / ECS 变成面板里可以填的输入框。** 只影响 `foreign` / `foreign_ecs` 两个组，
+且只在有人点「保存」时才重建这两个组；DNS 查询热路径、分流语义、缓存、并发竞速一行未动。
 
-1. **诊断页「上游」面板底部新增 ECS 输入框 + 保存按钮。**
+1. **诊断页「上游」面板底部新增 SOCKS5 + ECS 两栏 + 保存按钮**，对应原版 mosdns
+   「SOCKS5/ECS IP」那张卡片。
    0.1.13 把 `ecs` 改成空值后，唯一的填法是用文本编辑器改 `config.toml` ——
    但 `install.sh` 每次部署都会用仓库里的 `config.toml` 覆盖 `$DST/config/`，
    手改的值下次升级就没了。这正是 0.1.13 里「不做成输入框」的理由反过来咬人的地方：
    不做输入框，用户就只能改一个会被覆盖的文件。
-   - `GET /api/ecs` 返回当前生效值与落盘路径；`POST /api/ecs`（`{"ecs":"…"}`
-     或裸文本）改值。空串合法 = 不带 ECS。
-   - 值先过 `IpAddr` 校验再落盘（`240e::/20` 这种带掩码的写法会被拒，前缀长度由
-     `dnsmsg::add_ecs` 固定为 /24 与 /56）。
-   - 持久化到 `state/ecs.txt`，**与 `config.toml` 分开**。`install.sh` 不碰这个文件，
-     所以重新部署后依然保留。启动时 `Engine::new` 读它覆盖 `config.toml` 的基线值，
-     日志里打一行 `ecs from …`。
-   - 保存即生效：`Engine::set_ecs` 用**当前活着的地址列表**重建 `foreign_ecs` 组
+   - `GET /api/group-settings` 返回两者当前值与落盘路径；
+     `POST /api/group-settings`（`{"socks5":…,"ecs":…}`）同时改两者。
+   - **先校验再落盘，两个值要么都生效要么都不生效**：`socks5` 必须是 `host:port`
+     （拒绝 `socks5://…`，否则会拼成 `socks5h://socks5://…`，查询全挂），
+     `ecs` 必须是纯地址（拒绝 `240e::/20` 这种带掩码写法，前缀长度由
+     `dnsmsg::add_ecs` 固定为 /24 与 /56）。空串对两者都合法：直连 / 不带 ECS。
+   - 分别持久化到 `state/socks5.txt` 与 `state/ecs.txt`，**与 `config.toml` 分开**。
+     `install.sh` 不碰这两个文件，所以重新部署后依然保留。启动时 `Engine::new`
+    读它们覆盖 `config.toml` 的基线值，日志打一行 `group settings from state: …`。
+   - 保存即生效：`Engine::rebuild_with` 用**当前活着的地址列表**重建组
      （不是用 `config.toml` 的基线，否则界面上加过的上游会被悄悄丢掉），
-     然后 `ArcSwap::store` 换掉。代价是该组的每成员计数与连接池清零——输入新前缀
-     不是热路径事件，可以接受。
-   - 「恢复 config.toml 基线」只恢复**地址列表**，不动 ECS：它是一项独立设置，
-     顺手清掉会让查询突然又不带前缀。
-2. **前端 30 秒轮询不会冲掉正在输入的 ECS。** `loadEcs()` 只在输入框没有焦点时回填，
-   与名单编辑器同样的处理。
+     然后 `ArcSwap::store` 换掉。代价是这两个组的每成员计数与连接池清零——
+     输入新值不是热路径事件，可以接受。
+   - `socks5` 同时作用于规则集的在线更新下载（`update_srs_set` 改用 `engine.socks5()`
+     这个**实时值**，而不是 `config.toml` 的静态值）：否则在面板里改了代理端口，
+     「更新」按钮会静默失效。`domestic` / `fakeip` 始终直连，绝不能被这条设置带偏。
+2. **「恢复 config.toml 基线」现在连这两个值一起清空**，并删掉 `state/socks5.txt`
+   与 `state/ecs.txt`。只回滚地址、把 socks5 留在原处，会得到一个既不是文件内容、
+   也不是用户刚点下那一刻预期的状态。确认框里明确写清了这一点。
+3. **前端 30 秒轮询不会冲掉正在输入的值。** `loadGroupSettings()` 只在输入框没有焦点
+   时回填，与名单编辑器同样的处理。
 
 ---
 

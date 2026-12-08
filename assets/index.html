@@ -324,6 +324,12 @@
     background: var(--surface-2);
   }
   .adder input[type=text] { flex: 1 1 240px; min-width: 180px; }
+  /* SOCKS5 / ECS 一行两个字段：label 包住输入框，所以 flex 要写在 label 上 */
+  .adder .fld { display: flex; align-items: center; gap: 8px; flex: 1 1 300px; min-width: 220px; }
+  .adder .fld > span {
+    font-family: var(--mono); font-size: 12.5px; color: var(--text-2); white-space: nowrap;
+  }
+  .adder .fld input[type=text] { flex: 1 1 auto; min-width: 0; }
   .adder .hint { font-size: 12px; color: var(--dim); flex: 1 1 100%; }
   .msg { font-size: 12px; min-height: 0; }
   .msg.err { color: var(--bad); }
@@ -659,12 +665,17 @@
       <span class="hint">「探测」列由右上角「测试延迟」按需触发：单发查询、不参与竞速，所以从不获胜的上游也有延迟可看；不点就不发任何包。</span>
     </div>
     <div class="adder">
-      <span class="mono" style="font-size:12.5px;color:var(--text-2)">ECS</span>
-      <input type="text" id="ecsVal" placeholder="留空 = 不带 ECS。示例：240e:0:0:1::1（电信）/ 2408:8000::1（联通）/ 2409:8000::1（移动）" autocomplete="off" spellcheck="false">
-      <button class="btn primary" id="ecsSave">保存</button>
-      <span class="msg" id="ecsMsg"></span>
-      <span class="hint">只作用于 <span class="mono">foreign_ecs</span> 组：告诉国外上游「我在哪个网段」，让它返回离你更近的 CDN 节点。填你宽带所属运营商的一个地址即可，前缀长度固定 /24（v4）、/56（v6）。</span>
-      <span class="hint">保存后立即重建该组并生效，写入 <span class="mono" id="ecsPath">state/ecs.txt</span>；<b>install.sh 不会覆盖这个文件</b>，重新部署后依然保留。</span>
+      <label class="fld"><span>SOCKS5</span>
+        <input type="text" id="skVal" placeholder="127.0.0.1:7887   留空 = 直连" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="fld"><span>ECS</span>
+        <input type="text" id="ecsVal" placeholder="留空 = 不带 ECS。填 ipw.cn 显示的 IPv6，或本城市任意 IPv6，如 240e::1" autocomplete="off" spellcheck="false">
+      </label>
+      <button class="btn primary" id="gsSave" disabled>保存</button>
+      <span class="msg" id="gsMsg"></span>
+      <span class="hint">SOCKS5 作用于 <span class="mono">foreign</span> / <span class="mono">foreign_ecs</span> 两组，以及规则集的在线更新下载；<span class="mono">domestic</span> / <span class="mono">fakeip</span> 始终直连。</span>
+      <span class="hint">ECS 只作用于 <span class="mono">foreign_ecs</span>：告诉国外上游「我在哪个网段」，让它返回离你更近的 CDN 节点。只填地址，前缀长度固定 /24（v4）、/56（v6）。</span>
+      <span class="hint">保存后立即重建这两个组并生效，写入 <span class="mono" id="gsPath">state/socks5.txt</span> 与 <span class="mono" id="ecsPath">state/ecs.txt</span>；<b>install.sh 不会覆盖这两个文件</b>，重新部署后依然保留。</span>
     </div>
   </section>
 
@@ -1023,47 +1034,61 @@ $("upAddr").addEventListener("keydown", function (e) {
   if (e.key === "Enter") $("upAdd").click();
 });
 
-/* ---------------- ECS ---------------- */
-function ecsFlash(text, cls) {
-  var el = $("ecsMsg");
+/* ---------------- SOCKS5 / ECS ---------------- */
+function gsFlash(text, cls) {
+  var el = $("gsMsg");
   el.textContent = text;
   el.className = "msg " + (cls || "");
-  clearTimeout(ecsFlash._t);
-  ecsFlash._t = setTimeout(function () { el.textContent = ""; el.className = "msg"; }, 4000);
+  clearTimeout(gsFlash._t);
+  gsFlash._t = setTimeout(function () { el.textContent = ""; el.className = "msg"; }, 5000);
 }
 
 /* 只在输入框没被聚焦时回填，否则 30 秒轮询会把正在输入的值冲掉。 */
-async function loadEcs() {
+async function loadGroupSettings() {
   try {
-    var d = await getJSON("/api/ecs");
+    var d = await getJSON("/api/group-settings");
+    if (document.activeElement !== $("skVal")) $("skVal").value = d.socks5 || "";
     if (document.activeElement !== $("ecsVal")) $("ecsVal").value = d.ecs || "";
-    if (d.file) $("ecsPath").textContent = d.file;
+    if (d.files) {
+      if (d.files.socks5) $("gsPath").textContent = d.files.socks5;
+      if (d.files.ecs) $("ecsPath").textContent = d.files.ecs;
+    }
+    // 读不到当前值就允许保存，等于允许用两个空框把代理抹掉。
+    $("gsSave").disabled = false;
   } catch (e) {}
 }
 
-$("ecsSave").onclick = async function () {
-  var btn = $("ecsSave");
-  var val = $("ecsVal").value.trim();
+$("gsSave").onclick = async function () {
+  var btn = $("gsSave");
   btn.disabled = true;
   try {
-    var d = await postJSON("/api/ecs", { ecs: val });
+    var d = await postJSON("/api/group-settings", {
+      socks5: $("skVal").value.trim(),
+      ecs: $("ecsVal").value.trim(),
+    });
+    $("skVal").value = d.socks5 || "";
     $("ecsVal").value = d.ecs || "";
-    ecsFlash(d.ecs ? "已保存，foreign_ecs 组已重建" : "已清空，国外上游不再带 ECS", "okm");
+    gsFlash("已保存，foreign / foreign_ecs 组已重建", "okm");
     try { renderUps(await getJSON("/api/upstreams")); } catch (e) {}
   } catch (e) {
-    ecsFlash("保存失败：" + e.message, "err");
+    gsFlash("保存失败：" + e.message, "err");
   } finally {
     btn.disabled = false;
   }
 };
-$("ecsVal").addEventListener("keydown", function (e) {
-  if (e.key === "Enter") $("ecsSave").click();
+["skVal", "ecsVal"].forEach(function (id) {
+  $(id).addEventListener("keydown", function (e) {
+    if (e.key === "Enter") $("gsSave").click();
+  });
 });
 $("upRestore").onclick = async function () {
   var ok = await confirmDialog(
     "恢复 config.toml 基线",
     "将删除 <span class=\"mono\">state/upstreams.json</span>，所有上游组回到 " +
-      "<span class=\"mono\">config.toml</span> 里写死的地址。<br><br>你在界面上做过的增删会被丢弃。",
+      "<span class=\"mono\">config.toml</span> 里写死的地址。<br><br>" +
+      "界面里填的 <span class=\"mono\">SOCKS5</span> 和 <span class=\"mono\">ECS</span> 也会一起清空" +
+      "（<span class=\"mono\">state/socks5.txt</span>、<span class=\"mono\">state/ecs.txt</span> 被删除）。<br><br>" +
+      "你在界面上做过的增删会被丢弃。",
     "确认恢复"
   );
   if (!ok) return;
@@ -1481,7 +1506,7 @@ async function pollStats() {
 }
 async function pollUps() {
   try { renderUps(await getJSON("/api/upstreams")); } catch (e) {}
-  loadEcs();
+  loadGroupSettings();
 }
 async function pollRest() {
   try {

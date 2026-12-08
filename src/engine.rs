@@ -381,6 +381,42 @@ impl SlowLog {
     }
 }
 
+/// `state/<name>.txt` next to the upstream override file. One line, no JSON:
+/// these are values an operator may also fix by hand in a terminal.
+fn settings_path(override_file: &str, name: &str) -> std::path::PathBuf {
+    std::path::Path::new(override_file).with_file_name(format!("{name}.txt"))
+}
+
+/// `""` is legal (direct); otherwise it must be `host:port`.
+fn validate_socks5(s: &str) -> Result<(), String> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let bad = || format!("SOCKS5 要写成 host:port，例如 127.0.0.1:7887（收到 {s}）");
+    // `socks5h://…` is added when dialling; a scheme here would produce
+    // `socks5h://socks5://…` and every query would fail at runtime.
+    if s.contains("://") {
+        return Err(bad());
+    }
+    let (host, port) = s.rsplit_once(':').ok_or_else(bad)?;
+    if host.trim().is_empty() {
+        return Err(bad());
+    }
+    port.parse::<u16>().map_err(|_| bad())?;
+    Ok(())
+}
+
+/// `""` is legal (no ECS option). A prefix length such as `240e::/20` is not —
+/// the length is fixed at /24 (v4) / /56 (v6) by `dnsmsg::add_ecs`.
+fn validate_ecs(s: &str) -> Result<(), String> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    s.parse::<std::net::IpAddr>().map(|_| ()).map_err(|_| {
+        format!("ECS 要填纯地址，不要带 /64 或方括号（收到 {s}）")
+    })
+}
+
 pub struct Engine {
     pub cfg: Arc<Config>,
     pub rules: ArcSwap<RuleStore>,
@@ -444,26 +480,44 @@ impl Engine {
             }
             c
         };
+        // WebUI-saved SOCKS5 / ECS win over `config.toml`: `install.sh`
+        // overwrites the config on every deploy, so these files are the durable
+        // copy. `None` = never saved, keep the baseline.
+        let saved = |name: &str| -> Option<String> {
+            std::fs::read_to_string(settings_path(&cfg.upstream.override_file, name))
+                .ok()
+                .map(|s| s.trim().to_string())
+        };
+        let socks5_ov = saved("socks5");
+        let ecs_ov = saved("ecs");
+        if socks5_ov.is_some() || ecs_ov.is_some() {
+            crate::log_info!(
+                "group settings from state: socks5={:?} ecs={:?}",
+                socks5_ov.as_deref().unwrap_or("(config.toml)"),
+                ecs_ov.as_deref().unwrap_or("(config.toml)")
+            );
+        }
+        // Only the two foreign groups dial through socks5; `domestic` / `fakeip`
+        // must stay direct or every query would take the tunnel.
+        let tune_socks5 = |c: &mut crate::config::GroupCfg| {
+            if let Some(s) = &socks5_ov {
+                c.socks5 = s.clone();
+            }
+        };
 
         let domestic = Group::from_cfg("domestic", &tuned("domestic", &cfg.upstream.domestic))
             .expect("domestic upstream");
-        let foreign = Group::from_cfg("foreign", &tuned("foreign", &cfg.upstream.foreign))
-            .expect("foreign upstream");
+        let mut foreign_cfg = tuned("foreign", &cfg.upstream.foreign);
+        tune_socks5(&mut foreign_cfg);
+        let foreign = Group::from_cfg("foreign", &foreign_cfg).expect("foreign upstream");
         let foreign_ecs = cfg.upstream.foreign_ecs.as_ref().and_then(|base| {
             let mut c = tuned("foreign_ecs", base);
             if c.addrs.is_empty() {
                 return None;
             }
-            // WebUI-saved ECS wins over `config.toml`: `install.sh` overwrites
-            // the config on every deploy, so the file is the durable copy.
-            let f = std::path::Path::new(&cfg.upstream.override_file).with_file_name("ecs.txt");
-            if let Ok(text) = std::fs::read_to_string(&f) {
-                c.ecs = text.trim().to_string();
-                crate::log_info!(
-                    "ecs from {}: {}",
-                    f.display(),
-                    if c.ecs.is_empty() { "(none)".to_string() } else { c.ecs.clone() }
-                );
+            tune_socks5(&mut c);
+            if let Some(e) = &ecs_ov {
+                c.ecs = e.clone();
             }
             Group::from_cfg("foreign_ecs", &c).ok()
         });
@@ -591,11 +645,32 @@ impl Engine {
         Ok(())
     }
 
-    /// Where the WebUI-saved ECS lives. Deliberately *not* in `config.toml`:
-    /// `install.sh` copies the repo's `config.toml` over `$DST/config/` on every
-    /// deploy, so anything hand-edited there is gone after the next upgrade.
-    pub fn ecs_file(&self) -> std::path::PathBuf {
-        std::path::Path::new(&self.cfg.upstream.override_file).with_file_name("ecs.txt")
+    /// Where a WebUI-edited group setting lives (`state/socks5.txt`,
+    /// `state/ecs.txt`). Deliberately *not* in `config.toml`: `install.sh` copies
+    /// the repo's `config.toml` over `$DST/config/` on every deploy, so anything
+    /// hand-edited there is gone after the next upgrade.
+    pub fn settings_file(&self, name: &str) -> std::path::PathBuf {
+        settings_path(&self.cfg.upstream.override_file, name)
+    }
+
+    /// Read a saved setting (`None` = never saved, fall back to `config.toml`).
+    fn read_setting(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.settings_file(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
+    /// Write a saved setting. `tmp` + `rename` so a crash mid-write cannot leave
+    /// a truncated value that the next start would read as "no proxy".
+    fn write_setting(&self, name: &str, value: &str) -> Result<(), String> {
+        let path = self.settings_file(name);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension("txt.tmp");
+        std::fs::write(&tmp, value).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(())
     }
 
     /// The ECS currently in effect (`""` = no ECS option is added).
@@ -606,59 +681,79 @@ impl Engine {
         // Group disabled in `config.toml`: the saved value still exists on disk
         // and will be applied the moment the group comes back, so show it
         // instead of an empty box that would look like "nothing is configured".
-        self.ecs_override().unwrap_or_default()
+        self.read_setting("ecs").unwrap_or_default()
     }
 
-    /// Change the ECS on the `foreign_ecs` group and persist it.
-    ///
-    /// Only that group is touched: it is the one that needs a Chinese prefix so
-    /// the overseas resolver answers with a CDN edge near the user. `domestic`,
-    /// `foreign` and `fakeip` keep their baseline settings.
-    ///
-    /// The group is rebuilt from scratch, which drops the per-member counters
-    /// and connection pools — acceptable, since this happens when an operator
-    /// types a new prefix, not in any hot path.
-    pub fn set_ecs(&self, ecs: &str) -> Result<(), String> {
-        let ecs = ecs.trim();
-        if !ecs.is_empty() {
-            ecs.parse::<std::net::IpAddr>()
-                .map_err(|_| format!("不是合法的 IPv4 / IPv6 地址: {ecs}"))?;
+    /// The socks5 endpoint the foreign groups dial through (`""` = direct).
+    pub fn socks5(&self) -> String {
+        if let Some(s) = self.foreign.load_full().socks5() {
+            return s.to_string();
         }
-        // Persist first: a failed write must not leave memory holding a value
-        // that the next restart would silently drop.
-        let path = self.ecs_file();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, ecs).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.read_setting("socks5")
+            .unwrap_or_else(|| self.cfg.upstream.foreign.socks5.clone())
+    }
 
-        let Some(cur) = self.foreign_ecs.load_full() else {
-            // `[upstream.foreign_ecs]` is disabled in config.toml — the file is
-            // the only thing that can hold the value.
-            crate::log_info!("ecs -> {ecs:?} (foreign_ecs 未启用，仅写入 {} )", path.display());
+    /// Rebuild one group in place with a new socks5 / ECS, keeping the address
+    /// list that is currently live (not the `config.toml` baseline, otherwise
+    /// addresses added through the WebUI would silently disappear).
+    ///
+    /// Counters and connection pools are dropped with the old group — this runs
+    /// when an operator types a value, not in any hot path.
+    fn rebuild_with(&self, name: &str, socks5: &str, ecs: Option<&str>) -> Result<(), String> {
+        let Some(mut c) = self.base_group_cfg(name) else {
+            // `[upstream.foreign_ecs]` absent from config.toml: nothing to build,
+            // the saved value still takes effect the moment the group exists.
             return Ok(());
         };
-        let mut c = self
-            .base_group_cfg("foreign_ecs")
-            .ok_or_else(|| "上游组 foreign_ecs 未在 config.toml 中定义".to_string())?;
-        c.addrs = cur.labels();
-        c.ecs = ecs.to_string();
-        let g = Arc::new(Group::from_cfg("foreign_ecs", &c)?);
-        self.foreign_ecs.store(Some(g));
-        crate::log_info!("ecs -> {ecs:?} (foreign_ecs 已按 {} 个上游重建)", c.addrs.len());
+        if let Some(g) = self.group(name) {
+            c.addrs = g.labels();
+        }
+        if c.addrs.is_empty() {
+            return Ok(());
+        }
+        c.socks5 = socks5.to_string();
+        if let Some(e) = ecs {
+            c.ecs = e.to_string();
+        }
+        let g = Arc::new(Group::from_cfg(name, &c)?);
+        self.publish_group(name, Some(g))?;
+        crate::log_info!(
+            "{name} rebuilt: socks5={:?} ecs={:?} ({} 个上游)",
+            c.socks5,
+            c.ecs,
+            c.addrs.len()
+        );
         Ok(())
     }
 
-    /// The ECS saved by the WebUI, if any (`None` = no override file).
-    fn ecs_override(&self) -> Option<String> {
-        std::fs::read_to_string(self.ecs_file())
-            .ok()
-            .map(|s| s.trim().to_string())
+    /// Apply the SOCKS5 / ECS pair typed into the WebUI.
+    ///
+    /// Validated as a pair before anything is written or rebuilt, so a typo in
+    /// one box cannot leave the other one half-applied. `socks5` goes to both
+    /// foreign groups (`domestic` / `fakeip` must stay direct); `ecs` only to
+    /// `foreign_ecs`, the group whose whole purpose is the Chinese prefix.
+    pub fn set_group_settings(&self, socks5: &str, ecs: &str) -> Result<(), String> {
+        let socks5 = socks5.trim();
+        let ecs = ecs.trim();
+        validate_socks5(socks5)?;
+        validate_ecs(ecs)?;
+        // Persist first: a failed write must not leave memory holding a value
+        // that the next restart would silently drop.
+        self.write_setting("socks5", socks5)?;
+        self.write_setting("ecs", ecs)?;
+        self.rebuild_with("foreign", socks5, None)?;
+        self.rebuild_with("foreign_ecs", socks5, Some(ecs))?;
+        crate::log_info!("group settings -> socks5={socks5:?} ecs={ecs:?}");
+        Ok(())
     }
 
-    /// Drop all overrides and rebuild the groups from `config.toml`.
+    /// Drop every override — address lists *and* the SOCKS5 / ECS pair — and
+    /// rebuild the groups from `config.toml`.
+    ///
+    /// "Restore baseline" has to mean all of it: leaving the socks5 behind while
+    /// the addresses snap back would produce a state that matches neither the
+    /// file nor what the operator just clicked. The confirmation dialog spells
+    /// out that the two boxes get cleared too.
     pub fn clear_overrides(&self) -> Result<(), String> {
         // Build everything from the baseline before touching either the file or
         // the live groups, so a broken baseline cannot leave a half-applied
@@ -682,12 +777,12 @@ impl Engine {
         for (name, g) in built {
             self.publish_group(name, g)?;
         }
-        // "Restore" means restoring the *address list*. The ECS is a separate,
-        // deliberately persisted setting — wiping it here would silently start
-        // sending queries without a prefix again. `build_group` only knows the
-        // `config.toml` baseline, so re-apply the saved value on top.
-        if let Some(ecs) = self.ecs_override() {
-            self.set_ecs(&ecs)?;
+        for name in ["socks5", "ecs"] {
+            match std::fs::remove_file(self.settings_file(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", self.settings_file(name).display())),
+            }
         }
         crate::log_info!("upstream overrides cleared, config.toml baseline restored");
         Ok(())
@@ -1437,6 +1532,32 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panel sends both boxes at once, so the validators are the only thing
+    /// standing between a typo and a group that cannot answer at all.
+    #[test]
+    fn group_settings_validators() {
+        // Empty is a legal value for both: no proxy / no ECS option.
+        assert!(validate_socks5("").is_ok());
+        assert!(validate_ecs("").is_ok());
+
+        assert!(validate_socks5("127.0.0.1:7887").is_ok());
+        assert!(validate_socks5("[::1]:7887").is_ok());
+        // A scheme would be prefixed again at dial time → `socks5h://socks5://…`.
+        assert!(validate_socks5("socks5://127.0.0.1:7887").is_err());
+        assert!(validate_socks5("127.0.0.1").is_err());
+        assert!(validate_socks5("127.0.0.1:").is_err());
+        assert!(validate_socks5(":7887").is_err());
+        assert!(validate_socks5("127.0.0.1:99999").is_err());
+
+        assert!(validate_ecs("240e:0:0:1::1").is_ok());
+        assert!(validate_ecs("223.5.5.5").is_ok());
+        // Prefix length is fixed in `dnsmsg::add_ecs`; accepting `240e::/20`
+        // here would silently mean /56 and mislead the operator.
+        assert!(validate_ecs("240e::/20").is_err());
+        assert!(validate_ecs("[240e::1]").is_err());
+        assert!(validate_ecs("240e::1 ").is_err());
+    }
 
     fn e(name: &str, ms: u32) -> LogEntry {
         LogEntry {
