@@ -8,7 +8,7 @@
 
 - 运行期**不引用** `/Applications/mosdns`：规则、订阅集、AdGuard 规则、学习列表全部来自自己的 `data/` 目录
 - 自身状态（缓存、自学习列表、日志）全部写入本项目目录
-- 单二进制 4.6 MB（arm64，静态链接除系统库外无外部依赖），无运行时依赖
+- 单二进制约 4.8 MB（arm64，静态链接除系统库外无外部依赖），无运行时依赖
 - 实测常驻内存 14 MB 量级，13 万条 geosite 规则加载耗时 27 ms
 
 ---
@@ -17,7 +17,7 @@
 
 ```
 dnsdk/
-├── target/release/dnsdk            编译产物（4.6 MB, Mach-O arm64，不入库）
+├── target/release/dnsdk            编译产物（约 4.8 MB, Mach-O arm64，不入库）
 ├── config/
 │   ├── config.toml                 生产配置（:53 主入口，API 127.0.0.1:9099）
 │   └── test.toml                   并行测试配置（127.0.0.1:5354，状态目录隔离）
@@ -203,7 +203,7 @@ sudo launchctl kickstart -k system/com.mosdns.service
 
 | 对象 | dnsdk 的动作 | 是否修改 |
 |---|---|---|
-| sing-box | 向 `127.0.0.1:53533` 发 DNS 查询取 FakeIP；通过 SOCKS5 `127.0.0.1:7887` / `7891` 发 DoH | **完全不写**。不读也不改 `/Applications/singbox` 下任何文件 |
+| sing-box | 向 `127.0.0.1:53533` 发 DNS 查询取 FakeIP；通过 SOCKS5 `127.0.0.1:7887` 发 DoH | **完全不写**。不读也不改 `/Applications/singbox` 下任何文件 |
 | mosdns | 首次安装时由 `init-data.sh` **只读**复制 `rule/ srs/ adguard/ gen/` 到自己的 `data/` | **完全不写**。之后运行期不再访问 |
 | 系统 DNS 设置 | 不修改（仍指向 `127.0.0.1:53`，与 mosdns 相同） | 否 |
 
@@ -243,7 +243,9 @@ dig @127.0.0.1 -p 53533 example.com A +short  # 直接问 sing-box 的 direct �
 `foreign` 组的 `socks5 = 127.0.0.1:7887`，不依赖 TUN 也能通。
 
 `:4444` 同样是恢复原版：`forward_nocn_ecs.yaml` 的 `sequence_google_node` 先 `exec: ecs 2408:8888::8`
-再查 `$foreignecs`（`https://8.8.8.8/dns-query`，socks5 `:7891`），dnsdk 对应 `foreign_ecs` 组。
+再查 `$foreignecs`（`https://8.8.8.8/dns-query`，原版 socks5 `:7891`），dnsdk 对应 `foreign_ecs` 组。
+注意：本机 sing-box 只开了 `:7887` 一个 socks 入站，所以 dnsdk 默认让 `foreign_ecs` 也走 `:7887`；
+原版那条链的 `:7891` 在本机其实是不通的（mosdns 的 `:4444` 也会失败）。
 这个组在「安全模式」（`leak_mode = false`）下还会参与未知域名的首查；开着兼容模式时它只被
 `:4444` 使用。
 
@@ -350,7 +352,7 @@ switch9=B、switch13=A，其余按配置映射；生效分支为 `sequence_*_cnf
 | `rewrite` 插件 | `rule/rewrite.txt` 为空（1 字节换行），且未挂载到任何入口 |
 | `hosts` 插件 | `rule/hosts.txt` 存在但**没有任何插件引用**（配置里 `txt_hosts = []`） |
 | 回家端口 `:3066` / `:3077` / `:3099` / `:3111` | 实测未监听，对应的 `sequence_home*` 未启用 |
-| `:4444`（国外上游 + ECS，经 socks5 `:7891`） | ✅ 已恢复（0.1.9）：`foreign_ecs_listen` 调试口，跳过规则直接查 `foreign_ecs`。该组在 `leak_mode = false` 时还参与未知域名首查，见 §5.2 |
+| `:4444`（国外上游 + ECS，经 socks5 `:7887`） | ✅ 已恢复（0.1.9）：`foreign_ecs_listen` 调试口，跳过规则直接查 `foreign_ecs`。该组在 `leak_mode = false` 时还参与未知域名首查，见 §5.2 |
 | `cnfake`（国内 FakeIP，`:1053` mihomo） | switch9=B 才启用，实际值是 A；上游 mihomo 也未启用。**配置与界面均已移除该开关** |
 | 规则订阅自动更新 | 原版由 mosdns 自身定时拉取；本实现只读当前已落盘的数据 |
 | AdGuard 规则在线管理与更新 | 只读取本地 `config.json` 与 `.rules` 文件 |
@@ -511,7 +513,7 @@ socks5 = "127.0.0.1:7887"
 addrs  = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
 
 [upstream.foreign_ecs]               # 仅 leak_mode = false 时使用
-socks5 = "127.0.0.1:7891"
+socks5 = "127.0.0.1:7887"
 ecs    = "2408:8888::8"
 addrs  = ["https://8.8.8.8/dns-query"]
 
@@ -824,7 +826,8 @@ rustup component add clippy    # 可选，装上后可跑 cargo clippy --release
 
 1. 新增 `Entry::ForeignEcs` 与配置项 `[server] foreign_ecs_listen`（默认 `["127.0.0.1:4444"]`）。
    跳过全部规则直接查 `foreign_ecs` 组（`https://8.8.8.8/dns-query` + ECS `2408:8888::8`，
-   socks5 `:7891`），对应原版 `sub_config/forward_nocn_ecs.yaml` 的 `sequence_google_node`。
+   socks5 `:7887`），对应原版 `sub_config/forward_nocn_ecs.yaml` 的 `sequence_google_node`。
+   原版写的是 `:7891`（另一个 socks 入站），但本机 sing-box 只开了 `:7887`，直接照抄会一直失败。
 2. 缓存命名空间 3，与 `:3333`（2）分开，调试结果不会互相覆盖，也不会污染主入口的 FakeIP。
 3. 动作记为 `代理(真实IP·ECS)`、命中集合 `强制国外(ECS)`；`foreign_ecs` 组被删或禁用时
    自动退回 `foreign`，端口不会变成黑洞。
@@ -1065,6 +1068,6 @@ SaaS 默认域名）均受影响，因此症状是「好些网站打不开」而
 | `:2222` | `sequence_local_in` | ✅ 相同 | 内部使用（`sequence_local_in` 只是包了一层 `$sequence_local`，行为一致） |
 | `127.0.0.1:9099` | HTTP API + WebUI | ✅ 相同 | 互斥运行，不冲突 |
 | `:3333` | 国外上游 `sequence_google_in` | ✅ 已恢复 | 原版是「国外 DNS 服务器」直通口；dnsdk 用同一端口提供调试口（区别：原版 socks5 留空、靠 TUN 兜住，dnsdk 显式走 socks5 `:7887`） |
-| `:4444` | 国外 + ECS（`sequence_google_node`） | ✅ 已恢复 | 0.1.9 起作为 `foreign_ecs_listen` 调试口；与原版一致走 8.8.8.8 + ECS `2408:8888::8`，socks5 `:7891` |
+| `:4444` | 国外 + ECS（`sequence_google_node`） | ✅ 已恢复 | 0.1.9 起作为 `foreign_ecs_listen` 调试口；与原版一致走 8.8.8.8 + ECS `2408:8888::8`，socks5 `:7887` |
 | `:3066`/`:3077`/`:3099`/`:3111` | 回家（未启用） | ❌ | 未监听 |
 | `127.0.0.1:53533` | 上游（sing-box direct） | ✅ 相同 | FakeIP 来源，方向是 mosdns→sing-box |
