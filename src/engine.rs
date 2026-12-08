@@ -429,6 +429,30 @@ fn validate_ecs(s: &str) -> Result<(), String> {
     })
 }
 
+/// Build an upstream group, falling back to the `config.toml` baseline when the
+/// saved override cannot be built.
+///
+/// `state/upstreams.json` is operator-editable, so it can hold a typo, a
+/// half-written file, or a spec copied from another machine. Panicking on that
+/// would be self-defeating: `panic = "abort"` under launchd is an unexplained
+/// restart loop, and the WebUI that could fix the file lives behind this very
+/// process. So: warn, retry the baseline, and only give up with a message.
+fn build_group_or_baseline(name: &str, tuned: &crate::config::GroupCfg, base: &crate::config::GroupCfg) -> Group {
+    match Group::from_cfg(name, tuned) {
+        Ok(g) => g,
+        Err(e) => {
+            crate::log_warn!("{e}; ignoring the saved override for {name}");
+            match Group::from_cfg(name, base) {
+                Ok(g) => g,
+                Err(e) => {
+                    crate::log_error!("{e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+}
+
 pub struct Engine {
     pub cfg: Arc<Config>,
     pub rules: ArcSwap<RuleStore>,
@@ -517,11 +541,17 @@ impl Engine {
             }
         };
 
-        let domestic = Group::from_cfg("domestic", &tuned("domestic", &cfg.upstream.domestic))
-            .expect("domestic upstream");
+        // A bad address in `state/upstreams.json` must not brick the daemon —
+        // see `build_group_or_baseline`.
+        let domestic_cfg = tuned("domestic", &cfg.upstream.domestic);
+        let domestic = build_group_or_baseline("domestic", &domestic_cfg, &cfg.upstream.domestic);
         let mut foreign_cfg = tuned("foreign", &cfg.upstream.foreign);
         tune_socks5(&mut foreign_cfg);
-        let foreign = Group::from_cfg("foreign", &foreign_cfg).expect("foreign upstream");
+        // The fallback keeps socks5 (a plain string that cannot fail to parse)
+        // and drops only the address / ECS overrides that broke the build.
+        let mut foreign_base = cfg.upstream.foreign.clone();
+        tune_socks5(&mut foreign_base);
+        let foreign = build_group_or_baseline("foreign", &foreign_cfg, &foreign_base);
         let foreign_ecs = cfg.upstream.foreign_ecs.as_ref().and_then(|base| {
             let mut c = tuned("foreign_ecs", base);
             if c.addrs.is_empty() {
@@ -531,10 +561,18 @@ impl Engine {
             if let Some(e) = &ecs_ov {
                 c.ecs = e.clone();
             }
-            Group::from_cfg("foreign_ecs", &c).ok()
+            match Group::from_cfg("foreign_ecs", &c) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    // Optional group: losing it costs the `:4444` debug port,
+                    // not the resolver — but say so instead of vanishing.
+                    crate::log_warn!("{e}; foreign_ecs disabled");
+                    None
+                }
+            }
         });
-        let fakeip = Group::from_cfg("fakeip", &tuned("fakeip", &cfg.upstream.fakeip))
-            .expect("fakeip upstream");
+        let fakeip_cfg = tuned("fakeip", &cfg.upstream.fakeip);
+        let fakeip = build_group_or_baseline("fakeip", &fakeip_cfg, &cfg.upstream.fakeip);
         let cache = Cache::new(cfg.cache.size, cfg.cache.lazy_ttl_secs);
         Arc::new(Self {
             // 5000 rows ≈ 600 KB; the /logs page searches this whole buffer.
@@ -926,13 +964,13 @@ impl Engine {
             return self.reject(&ctx, 0, "屏蔽AAAA", dnsmsg::nodata(&req));
         }
 
-        let marks = {
+        // One `load_full` for both: `marks` and `tags` must see the same
+        // rule set, and a reload landing between two loads would pair a mark
+        // set with the tag names of a different generation.
+        let (marks, tags) = {
             let rules = self.rules.load_full();
-            rules.marks(&name, &self.learned)
-        };
-        let tags = {
-            let rules = self.rules.load_full();
-            rules.tags(marks)
+            let marks = rules.marks(&name, &self.learned);
+            (marks, rules.tags(marks))
         };
         let ctx = Ctx { name, qtype, tags, t0 };
 
@@ -1595,6 +1633,26 @@ mod tests {
         assert!(validate_ecs("240e::1 ").is_err());
     }
 
+    /// A broken entry in `state/upstreams.json` must cost a warning, not the
+    /// resolver: the group falls back to the `config.toml` baseline.
+    #[test]
+    fn bad_saved_override_falls_back_to_the_baseline() {
+        let base = crate::config::GroupCfg {
+            concurrent: 1,
+            timeout_ms: 3000,
+            socks5: String::new(),
+            ecs: String::new(),
+            addrs: vec!["udp://1.1.1.1:53".into()],
+        };
+        let broken = crate::config::GroupCfg {
+            addrs: vec!["not an address".into(), "".into()],
+            ..base.clone()
+        };
+        let g = build_group_or_baseline("foreign", &broken, &base);
+        assert_eq!(g.members.len(), 1);
+        assert_eq!(g.labels(), vec!["udp://1.1.1.1:53".to_string()]);
+    }
+
     fn e(name: &str, ms: u32) -> LogEntry {
         LogEntry {
             t: 1,
@@ -1701,7 +1759,9 @@ mod tests {
     }
 
     #[test]
-    fn hot_domains_stop_growing_at_the_cap() {        let mut m = HashMap::new();        // Fill past the cap with names seen exactly once (the CDN case).
+    fn hot_domains_stop_growing_at_the_cap() {
+        let mut m = HashMap::new();
+        // Fill past the cap with names seen exactly once (the CDN case).
         for i in 0..(TOP_CAP + 500) {
             top_insert(&mut m, &format!("n{i}.example"));
         }

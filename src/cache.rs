@@ -107,41 +107,38 @@ impl Cache {
     pub fn get(&self, key: &Key) -> Option<Hit> {
         let now = now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Split the guard once so `seq` and `map` can be borrowed together.
+        let Inner { map, seq } = &mut *inner;
 
-        // Past the lazy window the record is dead weight — drop it on the way
-        // past instead of carrying it until the next eviction.
-        let dead = inner
-            .map
-            .get(key)
-            .map(|e| now.saturating_sub(e.expire) > self.lazy_ttl);
-        if dead == Some(true) {
-            inner.map.remove(key);
-        }
-        let live = inner
-            .map
-            .get(key)
-            .map(|e| (e.expire, now >= e.expire, e.wire.clone(), e.label.clone()));
-        let (expire, stale, wire, label) = match live {
-            Some(v) => v,
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
+        // One lookup instead of three (probe for dead, probe for live, then
+        // probe again to touch). Past the lazy window the record is dead
+        // weight — drop it on the way past instead of carrying it until the
+        // next eviction.
+        let Some(e) = map.get_mut(key) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
         };
+        if now.saturating_sub(e.expire) > self.lazy_ttl {
+            map.remove(key);
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
 
         // Touch: a hit is what makes this an LRU and not a FIFO.
-        inner.seq += 1;
-        let seq = inner.seq;
-        if let Some(e) = inner.map.get_mut(key) {
-            e.last_used = seq;
-        }
+        *seq += 1;
+        e.last_used = *seq;
+
+        let expire = e.expire;
+        let stale = now >= expire;
+        let wire = e.wire.clone();
+        let label = e.label.to_string();
 
         self.hits.fetch_add(1, Ordering::Relaxed);
         if stale {
             self.stale.fetch_add(1, Ordering::Relaxed);
         }
         let ttl_left = expire.saturating_sub(now).min(u32::MAX as u64) as u32;
-        Some(Hit { wire, stale, label: label.to_string(), ttl_left })
+        Some(Hit { wire, stale, label, ttl_left })
     }
 
     pub fn insert(&self, key: Key, wire: Vec<u8>, ttl: u32, fakeip: bool, label: &str) {
@@ -394,24 +391,20 @@ fn evict(inner: &mut Inner, target: usize) {
         return;
     }
     // Trim more than strictly needed so the next eviction is far away — the
-    // same amortisation the old code did with `over + target / 10 + 1`.
-    let drop_n = (over + target / 10 + 1).min(len);
-    // Partial selection, not a full sort. We only need the `drop_n` coldest
-    // keys, and this runs while the global cache lock is held: at 100k entries
-    // `sort_unstable` was O(N log N) (~1.7M comparisons) on every eviction,
-    // stalling all four listeners. `select_nth_unstable_by_key` is O(N).
-    let mut keys: Vec<(u64, Key)> = inner
-        .map
-        .iter()
-        .map(|(k, e)| (e.last_used, k.clone()))
-        .collect();
-    if drop_n < keys.len() {
-        keys.select_nth_unstable_by_key(drop_n, |(s, _)| *s);
-        keys.truncate(drop_n);
-    }
-    for (_, k) in keys {
-        inner.map.remove(&k);
-    }
+    // same amortisation the old code did with `over + target / 10 + 1`. Never
+    // trim the whole map: the caller has just inserted an entry and expects it
+    // to survive, even when `target` is a degenerate 1 or 2.
+    let drop_n = (over + target / 10 + 1).min(len - 1);
+    // Partial selection, not a full sort: we only need the `drop_n` coldest
+    // stamps, and this runs while the global cache lock is held. Collecting
+    // plain `u64`s instead of `Key` clones turns ~100k string allocations into
+    // one `Vec` allocation, which is what made a full cache stall every query.
+    let mut stamps: Vec<u64> = inner.map.values().map(|e| e.last_used).collect();
+    stamps.select_nth_unstable(drop_n);
+    let cutoff = stamps[drop_n];
+    // `last_used` comes from a monotonic counter, so `>= cutoff` drops exactly
+    // the `drop_n` coldest entries and keeps the newest one.
+    inner.map.retain(|_, e| e.last_used >= cutoff);
 }
 
 #[cfg(test)]
@@ -555,6 +548,19 @@ mod tests {
         c.insert(key("new.example"), vec![1], 600, false, "udp://1.1.1.1:53");
         assert!(c.get(&key("hot.example")).is_some(), "touched entry was evicted");
         assert!(c.get(&key("cold0.example")).is_none(), "untouched entry survived");
+    }
+
+    /// A tiny cache must still keep what was just inserted. The over-trim
+    /// heuristic drops `10 % + 1`, which at capacity 2 is more than the map
+    /// holds — clamping it to `len - 1` is what keeps the fresh entry alive.
+    #[test]
+    fn tiny_cache_keeps_the_newest_entry() {
+        let c = Cache::new(2, 259_200);
+        for i in 0..6 {
+            c.insert(key(&format!("n{i}.example")), vec![1], 600, false, "udp://1.1.1.1:53");
+        }
+        assert!(c.len() <= 2, "cache grew past its limit: {}", c.len());
+        assert!(c.get(&key("n5.example")).is_some(), "the newest entry was evicted");
     }
 
     /// Under real pressure (many evictions, not just one) the partial selection

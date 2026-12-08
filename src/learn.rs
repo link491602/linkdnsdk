@@ -154,7 +154,8 @@ fn is_learnable(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
 }
 
-fn write_atomic(path: &Path, lines: &[String]) -> Result<(), String> {    let tmp = path.with_extension("tmp");
+fn write_atomic(path: &Path, lines: &[String]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;

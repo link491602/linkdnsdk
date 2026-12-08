@@ -67,12 +67,21 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> std::io::Resul
         }
     }
 
+    // The only body-carrying endpoint takes a small JSON blob. Without a cap a
+    // client can claim `Content-Length: 10GB` and make this task buffer until
+    // the process dies — the resolver dies with it.
+    const MAX_BODY: usize = 64 * 1024;
+    if content_length > MAX_BODY {
+        return Ok(());
+    }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_length {
-        let n = match sock.read(&mut tmp).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
+        // Same 5 s budget as the header read: a client that opens a socket and
+        // then goes quiet must not pin a task forever.
+        let n = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => break,
         };
         body.extend_from_slice(&tmp[..n]);
     }
