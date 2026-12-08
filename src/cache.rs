@@ -1,7 +1,7 @@
 //! Response cache: TTL + optimistic (stale-while-revalidate) + disk dump.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -22,7 +22,13 @@ pub struct Key {
 struct Entry {
     wire: Vec<u8>,
     expire: u64,
+    /// Monotonic insert order. Only used to sort the WebUI listing (newest
+    /// first); eviction uses `last_used`.
     stored: u64,
+    /// Monotonic *access* order — bumped on every hit. This is what makes the
+    /// eviction policy LRU instead of FIFO: a hot name inserted an hour ago
+    /// outlives a cold one inserted a minute ago.
+    last_used: u64,
     fakeip: bool,
     /// Which upstream produced this answer, kept so that a cache hit can still
     /// tell the log where the record originally came from.
@@ -47,6 +53,10 @@ pub struct Hit {
     pub wire: Vec<u8>,
     pub stale: bool,
     pub label: String,
+    /// Seconds left before the record expires (0 when already stale). Served as
+    /// the response TTL so the client's own cache counts down from here instead
+    /// of restarting at the original TTL on every hit.
+    pub ttl_left: u32,
 }
 
 /// One row of the cache listing shown in the WebUI.
@@ -87,25 +97,41 @@ impl Cache {
     pub fn get(&self, key: &Key) -> Option<Hit> {
         let now = now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = match inner.map.get(key) {
-            Some(e) => e,
+
+        // Past the lazy window the record is dead weight — drop it on the way
+        // past instead of carrying it until the next eviction.
+        let dead = inner
+            .map
+            .get(key)
+            .map(|e| now.saturating_sub(e.expire) > self.lazy_ttl);
+        if dead == Some(true) {
+            inner.map.remove(key);
+        }
+        let live = inner
+            .map
+            .get(key)
+            .map(|e| (e.expire, now >= e.expire, e.wire.clone(), e.label.clone()));
+        let (expire, stale, wire, label) = match live {
+            Some(v) => v,
             None => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
-        if now < entry.expire {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(Hit { wire: entry.wire.clone(), stale: false, label: entry.label.to_string() });
+
+        // Touch: a hit is what makes this an LRU and not a FIFO.
+        inner.seq += 1;
+        let seq = inner.seq;
+        if let Some(e) = inner.map.get_mut(key) {
+            e.last_used = seq;
         }
-        if now.saturating_sub(entry.expire) <= self.lazy_ttl {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        if stale {
             self.stale.fetch_add(1, Ordering::Relaxed);
-            return Some(Hit { wire: entry.wire.clone(), stale: true, label: entry.label.to_string() });
         }
-        inner.map.remove(key);
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        None
+        let ttl_left = expire.saturating_sub(now).min(u32::MAX as u64) as u32;
+        Some(Hit { wire, stale, label: label.to_string(), ttl_left })
     }
 
     pub fn insert(&self, key: Key, wire: Vec<u8>, ttl: u32, fakeip: bool, label: &str) {
@@ -122,6 +148,7 @@ impl Cache {
                 wire,
                 expire: now() + ttl as u64,
                 stored: seq,
+                last_used: seq,
                 fakeip,
                 label: label.into(),
             },
@@ -137,36 +164,58 @@ impl Cache {
     /// stale-while-revalidate window, not a bug.
     pub fn rows(&self, limit: usize) -> Vec<Row> {
         let now = now();
-        let inner = match self.inner.lock() {
-            Ok(i) => i,
-            Err(_) => return Vec::new(),
-        };
         let horizon = now.saturating_sub(self.lazy_ttl);
-        let mut out: Vec<(u64, Row)> = inner
-            .map
-            .iter()
-            .filter(|(_, e)| e.expire >= horizon)
-            .map(|(k, e)| {
-                let answers = match crate::dnsmsg::parse(&e.wire) {
+        // Under the lock: pick the newest `limit` entries and clone only those.
+        // Parsing a DNS message and formatting addresses is the expensive part
+        // and it needs no lock at all — doing it here used to freeze every
+        // query for as long as the panel took to render.
+        let picked: Vec<(String, u16, u64, bool, String, bool, Vec<u8>)> = {
+            let inner = match self.inner.lock() {
+                Ok(i) => i,
+                Err(_) => return Vec::new(),
+            };
+            let mut keys: Vec<(u64, &Key)> = inner
+                .map
+                .iter()
+                .filter(|(_, e)| e.expire >= horizon)
+                .map(|(k, e)| (e.stored, k))
+                .collect();
+            keys.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            keys.truncate(limit);
+            keys.into_iter()
+                .filter_map(|(_, k)| {
+                    let e = inner.map.get(k)?;
+                    Some((
+                        k.name.to_string(),
+                        k.qtype,
+                        e.expire,
+                        e.expire < now,
+                        e.label.to_string(),
+                        e.fakeip,
+                        e.wire.clone(),
+                    ))
+                })
+                .collect()
+        };
+
+        picked
+            .into_iter()
+            .map(|(name, qtype, expire, stale, label, fakeip, wire)| {
+                let answers = match crate::dnsmsg::parse(&wire) {
                     Ok(m) => crate::engine::answers_text(&m),
                     Err(_) => String::new(),
                 };
-                (
-                    e.stored,
-                    Row {
-                        name: k.name.to_string(),
-                        qtype: k.qtype,
-                        ttl_left: e.expire as i64 - now as i64,
-                        stale: e.expire < now,
-                        label: e.label.to_string(),
-                        fakeip: e.fakeip,
-                        answers,
-                    },
-                )
+                Row {
+                    name,
+                    qtype,
+                    ttl_left: expire as i64 - now as i64,
+                    stale,
+                    label,
+                    fakeip,
+                    answers,
+                }
             })
-            .collect();
-        out.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        out.into_iter().take(limit).map(|(_, r)| r).collect()
+            .collect()
     }
 
     pub fn flush(&self) -> usize {
@@ -176,41 +225,34 @@ impl Cache {
         n
     }
 
-    fn prune_expired(&self) {
-        let now = now();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let horizon = now.saturating_sub(self.lazy_ttl);
-        inner.map.retain(|_, e| e.expire >= horizon);
-    }
-
     pub fn dump(&self, path: &Path) -> Result<usize, String> {
-        self.prune_expired();
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Everything the writer needs, taken in one short lock hold. The write
+        // itself can be tens of thousands of records; keeping the lock across it
+        // froze every `get()` in the process (all four listeners) for the whole
+        // dump, which is the last thing a DNS server should do.
+        let snapshot: Vec<(Key, Vec<u8>, u64, Box<str>)> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now();
+            let horizon = now.saturating_sub(self.lazy_ttl);
+            inner.map.retain(|_, e| e.expire >= horizon);
+            inner
+                .map
+                .iter()
+                .filter(|(_, e)| !e.fakeip)
+                .map(|(k, e)| (k.clone(), e.wire.clone(), e.expire, e.label.clone()))
+                .collect()
+        };
+
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {parent:?}: {e}"))?;
         }
         let tmp = path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
-            f.write_all(b"DRC2").map_err(|e| e.to_string())?;
-            let entries: Vec<(&Key, &Entry)> =
-                inner.map.iter().filter(|(_, e)| !e.fakeip).collect();
-            f.write_all(&(entries.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-            for (k, e) in entries {
-                f.write_all(&(k.name.len() as u16).to_le_bytes()).ok();
-                f.write_all(k.name.as_bytes()).ok();
-                f.write_all(&k.qtype.to_le_bytes()).ok();
-                f.write_all(&[k.do_bit as u8, k.ns | if k.leak { 0x10 } else { 0 }]).ok();
-                f.write_all(&e.expire.to_le_bytes()).ok();
-                f.write_all(&(e.wire.len() as u32).to_le_bytes()).ok();
-                f.write_all(&e.wire).ok();
-                f.write_all(&(e.label.len() as u16).to_le_bytes()).ok();
-                f.write_all(e.label.as_bytes()).ok();
-            }
-            f.flush().ok();
-        }
+        write_snapshot(&tmp, &snapshot)?;
+        // Only now is the old file safe to replace: a half-written or failed
+        // dump leaves the previous one intact instead of destroying it.
         std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?}: {e}"))?;
-        Ok(inner.map.len())
+        Ok(snapshot.len())
     }
 
     pub fn load(&self, path: &Path) -> Result<usize, String> {
@@ -289,18 +331,53 @@ impl Cache {
             let seq = inner.seq;
             inner.map.insert(
                 Key { ns, name: name.into_boxed_str(), qtype, do_bit, leak },
-                Entry { wire, expire, stored: seq, fakeip: false, label: label.into() },
+                Entry {
+                    wire,
+                    expire,
+                    stored: seq,
+                    // The dump has no access order; insertion order is the best
+                    // available approximation until the first hit bumps it.
+                    last_used: seq,
+                    fakeip: false,
+                    label: label.into(),
+                },
             );
         }
         Ok(inner.map.len())
     }
 }
 
+/// Write one `DRC2` file. Every write is checked: a partial dump must fail
+/// loudly so `dump` never renames it over a good file.
+fn write_snapshot(path: &Path, entries: &[(Key, Vec<u8>, u64, Box<str>)]) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    let f = std::fs::File::create(path).map_err(|e| format!("create {path:?}: {e}"))?;
+    let mut w = BufWriter::new(f);
+    let wr = |w: &mut BufWriter<std::fs::File>, b: &[u8]| -> Result<(), String> {
+        w.write_all(b).map_err(|e| format!("write {path:?}: {e}"))
+    };
+    wr(&mut w, b"DRC2")?;
+    wr(&mut w, &(entries.len() as u32).to_le_bytes())?;
+    for (k, wire, expire, label) in entries {
+        wr(&mut w, &(k.name.len() as u16).to_le_bytes())?;
+        wr(&mut w, k.name.as_bytes())?;
+        wr(&mut w, &k.qtype.to_le_bytes())?;
+        wr(&mut w, &[k.do_bit as u8, k.ns | if k.leak { 0x10 } else { 0 }])?;
+        wr(&mut w, &expire.to_le_bytes())?;
+        wr(&mut w, &(wire.len() as u32).to_le_bytes())?;
+        wr(&mut w, wire)?;
+        wr(&mut w, &(label.len() as u16).to_le_bytes())?;
+        wr(&mut w, label.as_bytes())?;
+    }
+    w.flush().map_err(|e| format!("flush {path:?}: {e}"))?;
+    Ok(())
+}
+
 fn evict(inner: &mut Inner, target: usize) {
     let mut keys: Vec<(u64, Key)> = inner
         .map
         .iter()
-        .map(|(k, e)| (e.stored, k.clone()))
+        .map(|(k, e)| (e.last_used, k.clone()))
         .collect();
     keys.sort_unstable_by_key(|(s, _)| *s);
     let drop_n = (keys.len() - target) + target / 10 + 1;
@@ -415,5 +492,55 @@ mod tests {
             e.expire = now().saturating_sub(259_201);
         }
         assert!(c.get(&key("s.example")).is_none());
+    }
+
+    /// A hit must count down: the client's resolver caches what it is told, so
+    /// replaying the original TTL on every hit silently doubles the effective
+    /// lifetime of every record.
+    #[test]
+    fn hit_reports_the_remaining_ttl() {
+        let c = Cache::new(100, 259_200);
+        c.insert(key("t.example"), vec![1], 600, false, "udp://1.1.1.1:53");
+        {
+            let mut inner = c.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let e = inner.map.get_mut(&key("t.example")).unwrap();
+            e.expire = now() + 120;
+        }
+        let h = c.get(&key("t.example")).expect("hit");
+        assert!(!h.stale);
+        assert!((119..=120).contains(&h.ttl_left), "ttl_left = {}", h.ttl_left);
+    }
+
+    /// Eviction is LRU, not FIFO: a name that is being hit must outlive names
+    /// inserted after it but never touched again.
+    #[test]
+    fn eviction_prefers_the_least_recently_used() {
+        // Room for 10; every insert past that trims 10 % + 1 of the coldest.
+        let c = Cache::new(10, 259_200);
+        c.insert(key("hot.example"), vec![1], 600, false, "udp://1.1.1.1:53");
+        for i in 0..9 {
+            c.insert(key(&format!("cold{i}.example")), vec![1], 600, false, "udp://1.1.1.1:53");
+        }
+        // Touch the oldest entry so it stops being the eviction candidate.
+        assert!(c.get(&key("hot.example")).is_some());
+        // Overflow: the coldest (cold0, inserted right after hot) goes first.
+        c.insert(key("new.example"), vec![1], 600, false, "udp://1.1.1.1:53");
+        assert!(c.get(&key("hot.example")).is_some(), "touched entry was evicted");
+        assert!(c.get(&key("cold0.example")).is_none(), "untouched entry survived");
+    }
+
+    /// A failed write must not replace the previous dump: losing the cache is
+    /// survivable, replacing a good file with a half-written one is not.
+    #[test]
+    fn dump_counts_only_what_it_wrote() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-dumpn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.dump");
+        let c = Cache::new(100, 259_200);
+        c.insert(key("real.example"), vec![1], 600, false, "udp://1.1.1.1:53");
+        // FakeIP answers are deliberately not persisted.
+        c.insert(key("fake.example"), vec![1], 600, true, "udp://127.0.0.1:53533");
+        assert_eq!(c.dump(&path).unwrap(), 1, "count must exclude skipped entries");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
