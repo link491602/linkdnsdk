@@ -140,17 +140,15 @@
   .fab.spin svg { animation: spin .6s ease; }
 
   /* ---------- layout ---------- */
+  /* 铺满窗口：面板本身就是表格，留 1240 的居中栏等于把两侧屏幕扔掉。
+     只有超宽屏才封顶，避免一行横穿 3000 px 没法看。 */
   main {
-    max-width: 1240px; margin: 0 auto;
-    padding: 20px 26px 64px;
+    max-width: 2200px; margin: 0 auto;
+    /* 右侧 72px 是给右下角那颗悬浮刷新按钮留的：内容铺满后它会压住表格最后一列。 */
+    padding: 20px 72px 64px 26px;
     display: grid; gap: 16px;
   }
-  /* Reserve a symmetric gutter for the floating refresh button whenever the
-     content would otherwise reach it (must come after the `main` shorthand). */
-  @media (max-width: 1380px) { main { padding-left: 78px; padding-right: 78px; } }
-  @media (max-width: 760px) { main { padding-left: 26px; padding-right: 70px; } }
-  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
-  @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+  @media (max-width: 760px) { main { padding-left: 20px; padding-right: 62px; } }
 
   /* ---------- tabs ---------- */
   .tabs {
@@ -199,7 +197,12 @@
   /* ---------- two-column pane (routing) ----------
      宽屏下左窄右宽：左边只放饼图和热点域名（都是窄表），右边给规则集 / 名单 /
      调试这些需要宽度的表。单列堆叠时右边会空掉半屏。 */
-  .cols { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 16px; align-items: start; }
+  /* 左栏随窗口长一点，但不超过 420：饼图在超宽栏里会显得孤零零。 */
+  .cols { display: grid; grid-template-columns: clamp(320px, 21vw, 420px) minmax(0, 1fr); gap: 16px; align-items: start; }
+  /* 「本地文件」列只在宽屏出现：窗口铺满后名称列会空出一大片，用它把空间填上，
+     顺便让人一眼看到规则集到底存在哪。窄屏直接隐藏，否则 9 列挤不下。 */
+  .c-path { display: none; }
+  @media (min-width: 1500px) { .c-path { display: table-cell; } }
   .col-side, .col-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
   @media (max-width: 1080px) { .cols { grid-template-columns: 1fr; } }
 
@@ -234,7 +237,7 @@
 
   /* ---------- switches ---------- */
   .switches {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
     gap: 8px; padding: 14px 18px;
   }
   .sw {
@@ -333,11 +336,13 @@
   }
   .adder input[type=text] { flex: 1 1 240px; min-width: 180px; }
   /* SOCKS5 / ECS 一行两个字段：label 包住输入框，所以 flex 要写在 label 上 */
-  .adder .fld { display: flex; align-items: center; gap: 8px; flex: 1 1 300px; min-width: 220px; }
+  .adder .fld { display: flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 220px; }
+  /* SOCKS5 的值永远是 host:port，不需要跟着窗口变宽；多出来的宽度全给 ECS。 */
+  .adder .fld.sk { flex: 0 1 330px; }
   .adder .fld > span {
     font-family: var(--mono); font-size: 12.5px; color: var(--text-2); white-space: nowrap;
   }
-  .adder .fld input[type=text] { flex: 1 1 auto; min-width: 0; }
+  .adder .fld input[type=text] { flex: 1 1 auto; width: auto; min-width: 0; }
   .adder .hint { font-size: 12px; color: var(--dim); flex: 1 1 100%; }
   .msg { font-size: 12px; min-height: 0; }
   .msg.err { color: var(--bad); }
@@ -638,7 +643,8 @@
     <div class="scroll" style="max-height:430px"><table id="srs"><thead>
       <tr>
         <th style="width:50px">启用</th>
-        <th>名称</th>
+        <th style="width:220px">名称</th>
+        <th class="c-path">本地文件</th>
         <th style="width:96px">类型</th>
         <th class="num" style="width:84px">条目数</th>
         <th style="width:118px">上次更新</th>
@@ -701,7 +707,7 @@
       <span class="hint">「探测」列由右上角「测试延迟」按需触发：单发查询、不参与竞速，所以从不获胜的上游也有延迟可看；不点就不发任何包。</span>
     </div>
     <div class="adder">
-      <label class="fld"><span>SOCKS5</span>
+      <label class="fld sk"><span>SOCKS5</span>
         <input type="text" id="skVal" placeholder="127.0.0.1:7887   留空 = 直连" autocomplete="off" spellcheck="false">
       </label>
       <label class="fld"><span>ECS</span>
@@ -1237,7 +1243,7 @@ function renderSrs(sets) {
   SRS_SETS = sets || [];
   var tb = $("srs").querySelector("tbody");
   if (!SRS_SETS.length) {
-    tb.innerHTML = '<tr><td colspan="8" class="empty">没有 srs 描述文件</td></tr>';
+    tb.innerHTML = '<tr><td colspan="9" class="empty">没有 srs 描述文件</td></tr>';
     return;
   }
   // 必需类型只剩一条时不给删除按钮：删掉它，分流表里就只剩「未知」。
@@ -1249,6 +1255,7 @@ function renderSrs(sets) {
       '<td><button class="sw mini' + (s.enabled ? " on" : "") + '" data-act="toggle" title="' +
         (s.enabled ? "点击停用" : "点击启用") + '" aria-label="启用开关"><span class="track"></span></button></td>' +
       '<td class="mono" style="font-size:12.5px">' + esc(s.name) + "</td>" +
+      '<td class="c-path dim mono" style="font-size:11.5px">' + esc(filesToText(s.files)) + "</td>" +
       '<td><span class="src">' + esc(s.type) + "</span></td>" +
       '<td class="num">' + full(s.rule_count) + "</td>" +
       '<td class="dim" style="font-size:12.5px;white-space:nowrap">' + fmtTime(s.last_updated) + "</td>" +
