@@ -1,0 +1,29 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          cd target/release
+          shasum -a 256 dnsdk > dnsdk.sha256
+          tar czf "dnsdk-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz" dnsdk dnsdk.sha256
+          cat dnsdk.sha256
+      - name: Upload
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/dnsdk-*.tar.gz
+          generate_release_notes: true

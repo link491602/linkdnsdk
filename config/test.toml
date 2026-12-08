@@ -1,0 +1,108 @@
+# dnsdk — 本机 DNS 分流器
+# 只读引用 /Applications/mosdns 下的规则源，所有状态写入本项目 state/ 目录。
+
+[log]
+level = "info"
+file = "state/test.log"
+
+[api]
+listen = "127.0.0.1:9098"
+
+[server]
+# 仅监听回环：测试实例不与生产抢端口，也不会触发 macOS 应用防火墙弹窗。
+# 需要从局域网测试时才改成 ":5354"。
+listen = ["127.0.0.1:5354"]
+node_listen = ["127.0.0.1:7778"]
+foreign_listen = ["127.0.0.1:5356"]
+foreign_ecs_listen = ["127.0.0.1:5357"]
+tcp_idle_secs = 60
+udp_recv_buffer = 1048576
+
+[rules]
+# 与生产共用同一份数据目录（只读）。若尚未初始化，先执行：
+#   sudo ./deploy/init-data.sh
+dir = "/Applications/dnsdk/data"
+
+# 订阅规则集：直接读取原 mosdns 的规则集描述文件，按 enabled 状态加载
+# （与原行为完全一致；例如 cuscn 两个来源均为 disabled，因此实际为空）
+srs_config = [
+  "srs/geositecn.json",
+  "srs/geositenocn.json",
+  "srs/geoipcn.json",
+  "srs/cuscn.json",
+  "srs/cusnocn.json",
+]
+
+# 手工维护的文本列表
+txt_whitelist = ["rule/whitelist.txt"]
+txt_greylist = ["rule/greylist.txt"]
+txt_blocklist = ["rule/blocklist.txt"]
+txt_realiplist = ["rule/realiplist.txt"]
+txt_ddnslist = ["rule/ddnslist.txt"]
+txt_direct_ip = ["rule/direct_ip.txt"]
+# 与生产配置一致：原配置没有任何插件引用 rule/hosts.txt
+txt_hosts = []
+
+adguard_dir = "adguard"
+
+# 自学习列表：写入本项目 state/，首次启动从 data/gen-seed 导入一次作为起点
+learn_dir = "state/test-gen"
+seed_learn_dir = "/Applications/dnsdk/data/gen-seed"
+
+# 上游：与 upstream_overrides.json 中实际启用的条目一致
+[upstream]
+override_file = "state/test-upstreams.json"
+
+[upstream.domestic]
+concurrent = 3
+timeout_ms = 3000
+addrs = [
+  "udp://2400:3200::1",
+  "udp://211.136.192.6",
+  "udp://2409:8057:2000:2::8",
+]
+
+[upstream.foreign]
+concurrent = 2
+timeout_ms = 3000
+socks5 = "127.0.0.1:7887"
+addrs = [
+  "https://1.1.1.1/dns-query",
+  "https://8.8.8.8/dns-query",
+]
+
+# 安全模式（leak_mode = false）时用于首查，带 ECS。
+# 对应原配置 sub_config/forward_nocn_ecs.yaml 的 sequence_google_node。
+# 当前 switch3 = A（兼容模式），此组不参与分流。
+[upstream.foreign_ecs]
+concurrent = 1
+timeout_ms = 3000
+socks5 = "127.0.0.1:7887"
+ecs = "2408:8888::8"
+addrs = ["https://8.8.8.8/dns-query"]
+
+# FakeIP 由 sing-box 的 direct 入站 (127.0.0.1:53533) 提供
+[upstream.fakeip]
+concurrent = 1
+timeout_ms = 2000
+addrs = ["udp://127.0.0.1:53533"]
+
+[cache]
+size = 100000
+lazy_ttl_secs = 259200
+dump_file = "state/test-cache.dump"
+dump_interval_secs = 36000
+
+[learn]
+ttl_days = 7
+
+[switches]
+block_invalid = true          # switch1
+leak_mode = true              # switch3
+block_soa_ptr_https = true    # switch5
+block_aaaa = false            # switch6
+adguard = true                # switch7
+prefer_ipv4 = false           # switch8
+prefer_ipv6 = false           # switch10
+cache = true                  # switch13
+route_learning = true

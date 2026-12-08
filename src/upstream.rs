@@ -1,0 +1,496 @@
+//! Upstream clients: UDP, TCP and DoH (optionally through SOCKS5).
+
+use crate::config::GroupCfg;
+use crate::dnsmsg;
+use arc_swap::ArcSwap;
+use hickory_proto::op::Message;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::task::JoinSet;
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    Udp(SocketAddr),
+    Tcp(SocketAddr),
+    Doh {
+        url: String,
+        host: String,
+        dial: Option<IpAddr>,
+    },
+}
+
+impl Target {
+    pub fn label(&self) -> String {
+        match self {
+            Target::Udp(a) => format!("udp://{a}"),
+            Target::Tcp(a) => format!("tcp://{a}"),
+            Target::Doh { url, .. } => url.clone(),
+        }
+    }
+}
+
+fn split_host_port(s: &str, default_port: u16) -> Result<(String, u16), String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty address".into());
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("bad address {s}"))?;
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        return Ok((host.to_string(), port));
+    }
+    let colons = s.matches(':').count();
+    if colons == 1 {
+        let (host, port) = s.rsplit_once(':').unwrap();
+        if let Ok(p) = port.parse::<u16>() {
+            return Ok((host.to_string(), p));
+        }
+    }
+    Ok((s.to_string(), default_port))
+}
+
+pub fn parse_target(spec: &str) -> Result<Target, String> {
+    let spec = spec.trim();
+    if let Some(rest) = spec.strip_prefix("https://").or_else(|| spec.strip_prefix("http://")) {
+        let scheme_https = spec.starts_with("https");
+        let (url_part, dial) = match rest.rsplit_once('@') {
+            Some((u, ip)) if !u.contains('/') => (
+                u,
+                Some(ip.parse::<IpAddr>().map_err(|_| format!("bad dial ip in {spec}"))?),
+            ),
+            Some((u, ip)) if ip.parse::<IpAddr>().is_ok() => (
+                u,
+                Some(ip.parse::<IpAddr>().map_err(|_| format!("bad dial ip in {spec}"))?),
+            ),
+            _ => (rest, None),
+        };
+        let (hostport, path) = match url_part.find('/') {
+            Some(i) => (&url_part[..i], &url_part[i..]),
+            None => (url_part, "/dns-query"),
+        };
+        let (host, port) = split_host_port(hostport, if scheme_https { 443 } else { 80 })?;
+        let url = format!(
+            "{}://{}:{}{}",
+            if scheme_https { "https" } else { "http" },
+            host,
+            port,
+            path
+        );
+        return Ok(Target::Doh { url, host, dial });
+    }
+    if let Some(rest) = spec.strip_prefix("udp://") {
+        let (h, p) = split_host_port(rest, 53)?;
+        let ip: IpAddr = h.parse().map_err(|_| format!("bad ip in {spec}"))?;
+        return Ok(Target::Udp(SocketAddr::new(ip, p)));
+    }
+    if let Some(rest) = spec.strip_prefix("tcp://") {
+        let (h, p) = split_host_port(rest, 53)?;
+        let ip: IpAddr = h.parse().map_err(|_| format!("bad ip in {spec}"))?;
+        return Ok(Target::Tcp(SocketAddr::new(ip, p)));
+    }
+    let (h, p) = split_host_port(spec, 53)?;
+    let ip: IpAddr = h.parse().map_err(|_| format!("bad ip in {spec}"))?;
+    Ok(Target::Udp(SocketAddr::new(ip, p)))
+}
+
+pub struct Upstream {
+    pub target: Target,
+    pub socks5: Option<String>,
+    pub ecs: Option<IpAddr>,
+    timeout: Duration,
+    client: ArcSwap<reqwest::Client>,
+    /// Queries dispatched to this member (counted at dispatch, so it also
+    /// covers the ones later aborted by a faster sibling).
+    pub tries: AtomicU64,
+    /// Queries that finished with a usable answer.
+    pub ok: AtomicU64,
+    /// Queries that failed (timeout / network / bad response).
+    pub fail: AtomicU64,
+    /// Queries whose answer was actually returned to the client (race winner).
+    pub adopted: AtomicU64,
+    pub total_ms: AtomicU64,
+}
+
+impl Upstream {
+    fn new(target: Target, socks5: Option<String>, ecs: Option<IpAddr>, timeout: Duration) -> Self {
+        let client = build_client(&target, socks5.as_deref(), timeout);
+        Self {
+            target,
+            socks5,
+            ecs,
+            timeout,
+            client: ArcSwap::from_pointee(client),
+            tries: Default::default(),
+            ok: Default::default(),
+            fail: Default::default(),
+            adopted: Default::default(),
+            total_ms: Default::default(),
+        }
+    }
+
+    /// Drop all pooled connections (called after sleep / network change).
+    pub fn reset(&self) {
+        if matches!(self.target, Target::Doh { .. }) {
+            let client = build_client(&self.target, self.socks5.as_deref(), self.timeout);
+            self.client.store(Arc::new(client));
+        }
+    }
+
+    pub async fn query(&self, req: &Message) -> Result<Message, String> {
+        self.tries.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let mut m = req.clone();
+        let id: u16 = rand::random();
+        m.set_id(id);
+        if let Some(ecs) = self.ecs {
+            dnsmsg::add_ecs(&mut m, ecs);
+        }
+        let wire = dnsmsg::encode(&m)?;
+
+        let raw = match &self.target {
+            Target::Udp(addr) => match udp_exchange(*addr, &wire, self.timeout).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.fail.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            },
+            Target::Tcp(addr) => match tcp_exchange(*addr, &wire, self.timeout).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.fail.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            },
+            Target::Doh { url, .. } => match self.doh_exchange(url, wire.clone()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.fail.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            },
+        };
+
+        let mut resp = match dnsmsg::parse(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fail.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+        if resp.id() != id {
+            self.fail.fetch_add(1, Ordering::Relaxed);
+            return Err("dns: response id mismatch".into());
+        }
+        // Truncated UDP answer -> retry over TCP when we know the address.
+        if resp.truncated() && !matches!(self.target, Target::Tcp(_)) {
+            if let Some(addr) = match &self.target {
+                Target::Udp(a) => Some(*a),
+                _ => None,
+            } {
+                if let Ok(v) = tcp_exchange(addr, &wire, self.timeout).await {
+                    if let Ok(m2) = dnsmsg::parse(&v) {
+                        resp = m2;
+                    }
+                }
+            }
+        }
+        resp.set_id(req.id());
+        self.ok.fetch_add(1, Ordering::Relaxed);
+        self.total_ms.fetch_add(
+            started.elapsed().as_micros() as u64,
+            Ordering::Relaxed,
+        );
+        Ok(resp)
+    }
+
+    async fn doh_exchange(&self, url: &str, wire: Vec<u8>) -> Result<Vec<u8>, String> {
+        let client = self.client.load_full();
+        let resp = client
+            .post(url)
+            .header("content-type", "application/dns-message")
+            .header("accept", "application/dns-message")
+            .body(wire)
+            .send()
+            .await
+            .map_err(|e| format!("doh send: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("doh status {status}"));
+        }
+        let body = resp.bytes().await.map_err(|e| format!("doh body: {e}"))?;
+        Ok(body.to_vec())
+    }
+}
+
+fn build_client(target: &Target, socks5: Option<&str>, timeout: Duration) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
+        .tcp_nodelay(true)
+        .use_rustls_tls();
+    if let Target::Doh { host, dial, .. } = target {
+        if let Some(ip) = dial {
+            b = b.resolve(host, SocketAddr::new(*ip, 443));
+        }
+    }
+    if let Some(s5) = socks5 {
+        if !s5.is_empty() {
+            // socks5h: let the proxy resolve, avoids a resolver loop on this host.
+            if let Ok(p) = reqwest::Proxy::all(format!("socks5h://{s5}")) {
+                b = b.proxy(p);
+            }
+        }
+    }
+    b.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn udp_exchange(addr: SocketAddr, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    let bind: SocketAddr = if addr.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    let sock = UdpSocket::bind(bind).await.map_err(|e| format!("udp bind: {e}"))?;
+    sock.connect(addr).await.map_err(|e| format!("udp connect: {e}"))?;
+    sock.send(wire).await.map_err(|e| format!("udp send: {e}"))?;
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
+        .await
+        .map_err(|_| format!("udp timeout {addr}"))?
+        .map_err(|e| format!("udp recv: {e}"))?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+async fn tcp_exchange(addr: SocketAddr, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    let fut = async {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("tcp connect {addr}: {e}"))?;
+        stream.set_nodelay(true).ok();
+        let len = wire.len() as u16;
+        let mut buf = Vec::with_capacity(wire.len() + 2);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(wire);
+        stream.write_all(&buf).await.map_err(|e| format!("tcp write: {e}"))?;
+        let mut lenbuf = [0u8; 2];
+        stream.read_exact(&mut lenbuf).await.map_err(|e| format!("tcp read len: {e}"))?;
+        let n = u16::from_be_bytes(lenbuf) as usize;
+        let mut out = vec![0u8; n];
+        stream.read_exact(&mut out).await.map_err(|e| format!("tcp read body: {e}"))?;
+        Ok::<Vec<u8>, String>(out)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("tcp timeout {addr}"))?
+}
+
+/// Runtime overrides for the per-group member lists.
+///
+/// Kept in a separate JSON file so `config.toml` remains the documented,
+/// human-edited baseline; deleting the file restores the baseline.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Overrides {
+    /// group name -> address specs (`udp://`, `tcp://`, `https://` …)
+    #[serde(default)]
+    pub groups: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Overrides {
+    pub fn load(path: &std::path::Path) -> Self {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => return Self::default(),
+        };
+        match serde_json::from_str::<Overrides>(&text) {
+            Ok(mut o) => {
+                o.groups.retain(|_, v| !v.is_empty());
+                crate::log_info!(
+                    "upstream overrides loaded from {} ({} groups)",
+                    path.display(),
+                    o.groups.len()
+                );
+                o
+            }
+            Err(e) => {
+                crate::log_warn!("bad upstream overrides {}: {e}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        if self.groups.is_empty() {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("remove {}: {e}", path.display()))?;
+            }
+            return Ok(());
+        }
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            }
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// A group of upstreams queried concurrently, first success wins.
+pub struct Group {
+    pub members: Vec<Arc<Upstream>>,
+    concurrent: usize,
+}
+
+impl Group {
+    pub fn from_cfg(name: &str, cfg: &GroupCfg) -> Result<Self, String> {
+        if cfg.addrs.is_empty() {
+            return Err(format!("upstream group {name}: no addresses"));
+        }
+        let timeout = Duration::from_millis(cfg.timeout_ms.max(100));
+        let ecs = if cfg.ecs.is_empty() {
+            None
+        } else {
+            Some(cfg.ecs.parse::<IpAddr>().map_err(|_| format!("bad ecs in {name}"))?)
+        };
+        let socks5 = if cfg.socks5.is_empty() { None } else { Some(cfg.socks5.clone()) };
+        let mut members = Vec::new();
+        for a in &cfg.addrs {
+            let target = parse_target(a)?;
+            members.push(Arc::new(Upstream::new(target, socks5.clone(), ecs, timeout)));
+        }
+        let concurrent = cfg.concurrent.max(1).min(members.len());
+        Ok(Self { members, concurrent })
+    }
+
+    pub fn reset(&self) {
+        for m in &self.members {
+            m.reset();
+        }
+    }
+
+    /// Current member labels, in the order they are raced.
+    pub fn labels(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.target.label()).collect()
+    }
+
+    /// How many members are queried in parallel (`1` = strict failover).
+    pub fn concurrent(&self) -> usize {
+        self.concurrent
+    }
+
+    pub async fn query(&self, req: &Message) -> Result<(Message, String), String> {
+        if self.concurrent <= 1 {
+            let mut last = String::from("no upstream tried");
+            for m in &self.members {
+                match m.query(req).await {
+                    Ok(v) => {
+                        m.adopted.fetch_add(1, Ordering::Relaxed);
+                        return Ok((v, m.target.label()));
+                    }
+                    Err(e) => last = format!("{}: {e}", m.target.label()),
+                }
+            }
+            return Err(last);
+        }
+
+        // Race the first `concurrent` members. The loser's task is aborted, so it
+        // never reaches the `ok`/`fail` counters — `tries` is what tells the two
+        // apart in the UI ("attempted but always beaten" vs "never used").
+        let mut set: JoinSet<(Result<Message, String>, Arc<Upstream>)> = JoinSet::new();
+        for m in self.members.iter().take(self.concurrent) {
+            let m = m.clone();
+            let req = req.clone();
+            set.spawn(async move {
+                let out = m.query(&req).await;
+                (out, m)
+            });
+        }
+        let mut last = String::from("no upstream tried");
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((Ok(msg), u)) => {
+                    u.adopted.fetch_add(1, Ordering::Relaxed);
+                    let label = u.target.label();
+                    set.abort_all();
+                    return Ok((msg, label));
+                }
+                Ok((Err(e), u)) => last = format!("{}: {e}", u.target.label()),
+                Err(e) => last = format!("join: {e}"),
+            }
+        }
+        Err(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The WebUI stores the *normalised* label and later deletes by that exact
+    /// string, so `parse_target(label).label()` must be a fixed point.
+    #[test]
+    fn label_is_idempotent() {
+        for spec in [
+            "udp://2400:3200::1",
+            "udp://[2400:3200::1]:53",
+            "udp://211.136.192.6",
+            "tcp://8.8.8.8:53",
+            "https://dns.google/dns-query",
+            "https://1.1.1.1",
+            "http://127.0.0.1:8080/dns-query",
+            "223.5.5.5",
+        ] {
+            let once = parse_target(spec).unwrap_or_else(|e| panic!("{spec}: {e}")).label();
+            let twice = parse_target(&once).unwrap_or_else(|e| panic!("{once}: {e}")).label();
+            assert_eq!(once, twice, "label not stable for {spec}");
+        }
+    }
+
+    #[test]
+    fn overrides_roundtrip_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-ov-{}", std::process::id()));
+        let path = dir.join("upstreams.json");
+        let mut o = Overrides::default();
+        o.groups
+            .insert("domestic".into(), vec!["udp://223.5.5.5:53".into()]);
+        o.save(&path).expect("save");
+
+        let back = Overrides::load(&path);
+        assert_eq!(
+            back.groups.get("domestic").map(|v| v.as_slice()),
+            Some(&["udp://223.5.5.5:53".to_string()][..])
+        );
+
+        // An empty override set removes the file entirely (back to config.toml).
+        Overrides::default().save(&path).expect("clear");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_addrs_is_rejected() {
+        let cfg = GroupCfg {
+            concurrent: 1,
+            timeout_ms: 3000,
+            socks5: String::new(),
+            ecs: String::new(),
+            addrs: vec![],
+        };
+        assert!(Group::from_cfg("domestic", &cfg).is_err());
+    }
+}

@@ -1,0 +1,12 @@
+[
+  {
+    "name": "geosite_no_cn",
+    "type": "geositenocn",
+    "files": "srs/geolocation-!cn.srs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/geolocation-!cn.srs",
+    "enabled": true,
+    "auto_update": false,
+    "update_interval_hours": 24,
+    "rule_count": 0
+  }
+]

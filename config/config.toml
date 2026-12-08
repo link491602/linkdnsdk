@@ -1,0 +1,137 @@
+# dnsdk — 本机 DNS 分流器
+# 只读引用 /Applications/mosdns 下的规则源，所有状态写入本项目 state/ 目录。
+
+[log]
+level = "info"
+file = "state/dnsdk.log"
+
+[api]
+listen = "127.0.0.1:9099"
+
+[server]
+# 只监听回环：本机 macOS 系统解析器指向 127.0.0.1（scutil --dns 可查），
+# sing-box 的 nodedns 也连 127.0.0.1:7777。局域网设备不需要使用本机 DNS，
+# 因此不再监听 0.0.0.0 —— 这样 macOS 应用防火墙也不会再弹「接受传入网络连接」。
+# 同时保留 ::1，避免走 IPv6 回环的客户端解析失败。
+listen = ["127.0.0.1:53", "[::1]:53"]
+# 国内解析专用入口，对应原配置中 entry = sequence_local 的三个监听：
+#   :7777  sing-box 节点域名解析（sing-box dns.servers[nodedns] = udp 127.0.0.1:7777）
+#   :8888  sing-box 使用的服务器
+#   :2222  内部使用 / rewrite 回查
+node_listen = ["127.0.0.1:7777", "127.0.0.1:8888", "127.0.0.1:2222"]
+# 调试端口：跳过所有规则与 FakeIP，强制走 foreign 组（经 socks5 到 1.1.1.1 / 8.8.8.8）。
+#   dig @127.0.0.1 -p 3333 example.com A
+# 用来回答「国外上游眼里这个域名是什么」，不用先把它塞进 realiplist。
+# 留空 = 不开放此端口（默认不开放，只有写了地址才会 bind）。
+foreign_listen = ["127.0.0.1:3333"]
+# 调试端口 2：同样跳过规则，但走 foreign_ecs 组（8.8.8.8 + ECS 2408:8888::8）。
+# 对应原配置 sub_config/forward_nocn_ecs.yaml 的 :4444。
+#   dig @127.0.0.1 -p 4444 example.com A
+# 与 3333 的差别：告诉 CDN「客户端在中国」，用来对比带/不带 ECS 的 CDN 选点。
+foreign_ecs_listen = ["127.0.0.1:4444"]
+tcp_idle_secs = 60
+udp_recv_buffer = 1048576
+
+[rules]
+# 自持数据目录：规则、订阅集、AdGuard 规则全部来自这里，运行时不引用 /Applications/mosdns。
+# 由 deploy/init-data.sh 从原目录单向复制而来，之后两边互不影响。
+dir = "/Applications/dnsdk/data"
+
+# 订阅规则集：直接读取原 mosdns 的规则集描述文件，按 enabled 状态加载
+# （与原行为完全一致；例如 cuscn 两个来源均为 disabled，因此实际为空）
+srs_config = [
+  "srs/geositecn.json",
+  "srs/geositenocn.json",
+  "srs/geoipcn.json",
+  "srs/cuscn.json",
+  "srs/cusnocn.json",
+]
+
+# 手工维护的文本列表
+txt_whitelist = ["rule/whitelist.txt"]
+txt_greylist = ["rule/greylist.txt"]
+txt_blocklist = ["rule/blocklist.txt"]
+# rule/cnfakeipfilter.txt 不再加载：cn_fakeip 移除后没有任何分支读 mark 10。
+txt_realiplist = ["rule/realiplist.txt"]
+txt_ddnslist = ["rule/ddnslist.txt"]
+txt_direct_ip = ["rule/direct_ip.txt"]
+# 原配置没有任何插件引用 rule/hosts.txt（该文件存在但未挂载），保持一致不加载
+txt_hosts = []
+
+adguard_dir = "adguard"
+
+# 自学习列表：写入本项目 state/，首次启动从 data/gen-seed 导入一次作为起点
+learn_dir = "state/gen"
+seed_learn_dir = "/Applications/dnsdk/data/gen-seed"
+
+# 上游：与 upstream_overrides.json 中实际启用的条目一致
+[upstream]
+# WebUI 里增删上游后的落盘位置；该文件存在时其成员列表覆盖下面的 addrs。
+# 删掉它（或点界面上的「恢复 config.toml」）即回到本文件的基线。
+override_file = "state/upstreams.json"
+
+[upstream.domestic]
+concurrent = 3
+timeout_ms = 3000
+addrs = [
+  "udp://2400:3200::1",
+  "udp://211.136.192.6",
+  "udp://2409:8057:2000:2::8",
+]
+
+[upstream.foreign]
+concurrent = 2
+timeout_ms = 3000
+socks5 = "127.0.0.1:7887"
+# 与 sub_config/forward_nocn.yaml 的 foreign 组逐条对齐（aliapi, concurrent 2）：
+#   1.1.1.1 + 8.8.8.8，仅此两条。原配置里没有 dns.google。
+addrs = [
+  "https://1.1.1.1/dns-query",
+  "https://8.8.8.8/dns-query",
+]
+
+# 安全模式（leak_mode = false）时用于首查，带 ECS；`:4444` 调试口也用它。
+# 对应原配置 sub_config/forward_nocn_ecs.yaml 的 sequence_google_node：
+#   exec: ecs 2408:8888::8  →  $foreignecs（aliapi, https://8.8.8.8/dns-query）
+# 注意 socks5：原版写的是 :7891（另一个 socks 入站），本机 sing-box 只开了 :7887，
+# 所以这里与 foreign 组共用 :7887。若你确实有独立入站，改回 :7891 即可。
+# 当前 switch3 = A（兼容模式），此组不参与分流；只有 :4444 与 leak_mode=false 会用到。
+[upstream.foreign_ecs]
+concurrent = 1
+timeout_ms = 3000
+socks5 = "127.0.0.1:7887"
+ecs = "2408:8888::8"
+addrs = ["https://8.8.8.8/dns-query"]
+
+# FakeIP 由 sing-box 的 direct 入站 (127.0.0.1:53533) 提供
+[upstream.fakeip]
+concurrent = 1
+timeout_ms = 2000
+addrs = ["udp://127.0.0.1:53533"]
+
+[cache]
+size = 100000
+lazy_ttl_secs = 259200
+dump_file = "state/cache.dump"
+dump_interval_secs = 36000
+
+[learn]
+# 学习条目的有效期（天）。超过之后，该域名在下次被访问时**忽略这条记忆**，
+# 重新走一次 Classify 判定（1~2 轮上游），判定结果会刷新日期。
+# 这样既不需要 mosdns 那种「每天 save→flush→重查 3722 个域名」的定时任务，
+# 又能让过期判断（CDN 换了、后来加了 IPv6）自己纠正。
+# 落盘时日期写在 `full:name #d=<day>` 注释里，文件仍是 mosdns 兼容格式。
+ttl_days = 7
+
+[switches]
+block_invalid = true          # switch1
+leak_mode = true              # switch3
+block_soa_ptr_https = true    # switch5
+block_aaaa = false            # switch6
+adguard = true                # switch7
+cache = true                  # switch13
+route_learning = true
+# 以下两项在原配置中也是 A/B 未启用，本实现不生效（启动时会打印告警），
+# 保留字段仅为兼容原 switch 编号，界面上已不再提供开关。
+prefer_ipv4 = false           # switch8
+prefer_ipv6 = false           # switch10

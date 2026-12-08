@@ -1,0 +1,12 @@
+[
+  {
+    "name": "geoip_cn",
+    "type": "geoipcn",
+    "files": "srs/geoip-cn.srs",
+    "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
+    "enabled": true,
+    "auto_update": false,
+    "update_interval_hours": 24,
+    "rule_count": 0
+  }
+]

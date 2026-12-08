@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  dnsdk LaunchDaemon 模板
+
+  安装位置约定：
+    /Applications/dnsdk/dnsdk          可执行文件
+    /Applications/dnsdk/config/config.toml 配置
+    /Applications/dnsdk/state/             运行状态（缓存、学习列表、日志）
+
+  规则与订阅集全部来自 /Applications/dnsdk/data（自持），运行期不引用 mosdns。
+
+  与原 com.mosdns.service 的差异：
+    * 原 plist 为 RunAtLoad=false / KeepAlive=false（需手工 launchctl start）；
+      本模板默认开机自启并在退出后自动重启，因为 DNS 服务中断会直接断网。
+      如需与原行为一致，把 RunAtLoad 与 KeepAlive 都改成 <false/>。
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dnsdk.service</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/dnsdk/dnsdk</string>
+        <string>-c</string>
+        <string>/Applications/dnsdk/config/config.toml</string>
+        <string>-d</string>
+        <string>/Applications/dnsdk</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- 需要绑定 53 端口，必须以 root 运行 -->
+    <key>UserName</key>
+    <string>root</string>
+
+    <key>StandardOutPath</key>
+    <string>/Applications/dnsdk/state/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Applications/dnsdk/state/stderr.log</string>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>

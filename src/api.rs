@@ -1,0 +1,711 @@
+//! Minimal HTTP/1.1 control API + embedded dashboard (127.0.0.1 only).
+
+use crate::engine::Engine;
+use crate::rules;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const LOGS_HTML: &str = include_str!("../assets/logs.html");
+
+/// Ring-buffer depth scanned by `/api/logs` and `/api/domains`. Single source of
+/// truth lives next to the ring itself.
+const LOG_SCAN_CAP: usize = crate::engine::LOG_CAP;
+
+pub async fn serve(addr: String, engine: Arc<Engine>) -> Result<(), String> {
+    let listener = TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("api bind {addr}: {e}"))?;
+    crate::log_info!("api listening on http://{addr}");
+    loop {
+        match listener.accept().await {
+            Ok((sock, _)) => {
+                let e = engine.clone();
+                tokio::spawn(async move {
+                    let _ = handle_conn(sock, e).await;
+                });
+            }
+            Err(e) => crate::log_warn!("api accept: {e}"),
+        }
+    }
+}
+
+async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        let n = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(()),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(p) = find_header_end(&buf) {
+            break p;
+        }
+        if buf.len() > 64 * 1024 {
+            return Ok(());
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = match sock.read(&mut tmp).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        body.extend_from_slice(&tmp[..n]);
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.clone(), String::new()),
+    };
+
+    let (status, ctype, payload) = route(&method, &path, &query, &body, &engine).await;
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    sock.write_all(header.as_bytes()).await?;
+    sock.write_all(&payload).await?;
+    sock.flush().await?;
+    Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// One query-string parameter, still percent-encoded.
+fn qparam<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        if k == key {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+/// Minimal `application/x-www-form-urlencoded` decoder (`%XX` and `+`).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let hi = (b[i + 1] as char).to_digit(16);
+                let lo = (b[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn route(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    engine: &Arc<Engine>,
+) -> (&'static str, &'static str, Vec<u8>) {
+    let limit = qparam(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200);
+    match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            ("200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec())
+        }
+        ("GET", "/logs") | ("GET", "/logs.html") => {
+            ("200 OK", "text/html; charset=utf-8", LOGS_HTML.as_bytes().to_vec())
+        }
+        ("GET", "/api/stats") => ("200 OK", "application/json", stats_json(engine)),
+        ("GET", "/api/logs") => {
+            let q = qparam(query, "q").map(percent_decode).unwrap_or_default();
+            ("200 OK", "application/json", logs_json(engine, limit, &q))
+        }
+        ("GET", "/api/top") => ("200 OK", "application/json", top_json(engine, limit)),
+        ("GET", "/api/slow") => ("200 OK", "application/json", slow_json(engine, limit)),
+        ("GET", "/api/domains") => {
+            let kind = qparam(query, "kind").unwrap_or("proxy");
+            ("200 OK", "application/json", domains_json(engine, kind, limit))
+        }
+        ("GET", "/api/cache/list") => {
+            ("200 OK", "application/json", cache_list_json(engine, limit))
+        }
+        ("GET", "/api/rules") => ("200 OK", "application/json", rules_json(engine)),
+        ("POST", "/api/rules/reload") => match rules::load_store(&engine.cfg.rules) {
+            Ok((store, report)) => {
+                let n = store.stats.len();
+                engine.rules.store(Arc::new(store));
+                crate::log_info!("rules reloaded: {n} sets in {}ms", report.elapsed_ms);
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({"reloaded": n, "elapsed_ms": report.elapsed_ms}).to_string().into_bytes(),
+                )
+            }
+            Err(e) => (
+                "500 Internal Server Error",
+                "application/json",
+                json!({"error": e}).to_string().into_bytes(),
+            ),
+        },
+        ("GET", "/api/switches") => ("200 OK", "application/json", switches_json(engine)),
+        ("POST", "/api/switches") => match set_switch(engine, body) {
+            Ok(()) => ("200 OK", "application/json", switches_json(engine)),
+            Err(e) => ("400 Bad Request", "application/json", json!({"error": e}).to_string().into_bytes()),
+        },
+        ("POST", "/api/cache/flush") => {
+            let n = engine.cache.flush();
+            ("200 OK", "application/json", json!({"flushed": n}).to_string().into_bytes())
+        }
+        ("POST", "/api/cache/save") => match engine.cache.dump(std::path::Path::new(&engine.cfg.cache.dump_file)) {
+            Ok(n) => ("200 OK", "application/json", json!({"saved": n}).to_string().into_bytes()),
+            Err(e) => ("500 Internal Server Error", "application/json", json!({"error": e}).to_string().into_bytes()),
+        },
+        ("GET", "/api/upstreams") => ("200 OK", "application/json", upstreams_json(engine)),
+        ("POST", "/api/upstreams") => match edit_upstreams(engine, body) {
+            Ok(()) => ("200 OK", "application/json", upstreams_json(engine)),
+            Err(e) => (
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e}).to_string().into_bytes(),
+            ),
+        },
+        ("POST", "/api/upstreams/reset") => {
+            engine.reset_upstreams();
+            ("200 OK", "application/json", b"{\"reset\":true}".to_vec())
+        }
+        ("GET", "/api/match") => ("200 OK", "application/json", match_json(engine, query)),
+        _ => ("404 Not Found", "application/json", b"{\"error\":\"not found\"}".to_vec()),
+    }
+}
+
+fn stats_json(engine: &Arc<Engine>) -> Vec<u8> {
+    let s = &engine.stats;
+    let total = s.total.load(Ordering::Relaxed);
+    let up = engine.uptime().as_secs().max(1);
+    let lat_n = s.latency_n.load(Ordering::Relaxed).max(1);
+    let v = json!({
+        "total": total,
+        "qps": (total as f64 / up as f64 * 100.0).round() / 100.0,
+        "cache_hit": s.cache_hit.load(Ordering::Relaxed),
+        "cache_size": engine.cache.len(),
+        "blocked": s.blocked.load(Ordering::Relaxed),
+        // 「代理」= FakeIP 应答 + 经 socks5 取回真实地址的应答；两者对用户都是"走了代理"。
+        "proxy": s.fakeip.load(Ordering::Relaxed) + s.realip_proxy.load(Ordering::Relaxed),
+        "fakeip": s.fakeip.load(Ordering::Relaxed),
+        "realip": s.realip.load(Ordering::Relaxed),
+        "realip_proxy": s.realip_proxy.load(Ordering::Relaxed),
+        "noanswer": s.noanswer.load(Ordering::Relaxed),
+        "errors": s.errors.load(Ordering::Relaxed),
+        "avg_ms": s.latency_ms.load(Ordering::Relaxed) as f64 / lat_n as f64,
+        "uptime_secs": up,
+        "started_at": engine.started_wall,
+        "version": env!("CARGO_PKG_VERSION"),
+        "rss_mb": rss_mb(),
+        "switches": (*engine.sw.load_full()).clone(),
+        "learned": engine.learner.counts(),
+    });
+    v.to_string().into_bytes()
+}
+
+/// Peak resident set size of this process, in MiB (`ru_maxrss` is bytes on macOS).
+fn rss_mb() -> f64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+        return 0.0;
+    }
+    let bytes = if cfg!(target_os = "macos") {
+        ru.ru_maxrss as f64
+    } else {
+        ru.ru_maxrss as f64 * 1024.0
+    };
+    (bytes / 1_048_576.0 * 10.0).round() / 10.0
+}
+
+/// Case-insensitive match of one log row against the search box.
+///
+/// Domains are the main use case, but matching the rule sets / action /
+/// upstream too means "代理", "缓存", "阿里" all work as ad-hoc filters.
+/// The answer addresses are included as well: "250.0.27" finds every FakeIP
+/// row, which is the quickest way to check whether a domain is being faked.
+fn log_matches(
+    name: &str,
+    tags: &str,
+    action: &str,
+    upstream: &str,
+    answers: &str,
+    needle: &str,
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(needle)
+        || tags.to_lowercase().contains(needle)
+        || action.to_lowercase().contains(needle)
+        || upstream.to_lowercase().contains(needle)
+        || answers.to_lowercase().contains(needle)
+}
+
+/// `GET /api/logs?limit=N&q=text` — newest-first slice of the query ring.
+///
+/// `q` is matched server-side because the ring holds 5000 rows and the page
+/// should be able to search all of them, not just the visible window.
+fn logs_json(engine: &Arc<Engine>, limit: usize, q: &str) -> Vec<u8> {
+    let total = engine.logs.len();
+    let needle = q.trim().to_lowercase();
+    let mut matched = 0usize;
+    let mut rows: Vec<Value> = Vec::new();
+    for (t, name, qtype, mark, tags, action, upstream, answers, ms) in engine.logs.snapshot(LOG_SCAN_CAP) {
+        if !log_matches(&name, &tags, action, &upstream, &answers, &needle) {
+            continue;
+        }
+        matched += 1;
+        if rows.len() >= limit {
+            continue;
+        }
+        rows.push(json!({
+            "t": t,
+            "name": name,
+            "qtype": qtype,
+            "mark": mark,
+            "tag": tags,
+            "action": action,
+            "upstream": upstream,
+            "answers": answers,
+            "ms": ms,
+        }));
+    }
+    json!({ "total": total, "matched": matched, "rows": rows }).to_string().into_bytes()
+}
+
+/// Bucket an action label into the five card categories. Kept in sync with
+/// `actClass()` in `assets/index.html`; the order matters because labels overlap
+/// ("代理(真实IP)" is a proxy, "缓存(过期)" is a cache hit).
+fn action_kind(action: &str) -> &'static str {
+    if action.starts_with("缓存") {
+        "cache"
+    } else if action.contains("代理") {
+        "proxy"
+    } else if action.contains("直连") {
+        "direct"
+    } else if action == "无应答" {
+        "noanswer"
+    } else if action.contains("屏蔽") || action.contains("黑名单") || action.contains("记忆无记录") {
+        "block"
+    } else {
+        "other"
+    }
+}
+
+/// `GET /api/slow` — queries at or above `SLOW_MS`, longest first.
+fn slow_json(engine: &Arc<Engine>, limit: usize) -> Vec<u8> {
+    let rows: Vec<Value> = engine
+        .slow
+        .rows(limit.min(crate::engine::SLOW_CAP))
+        .into_iter()
+        .map(|e| {
+            json!({
+                "t": e.t,
+                "name": e.name,
+                "qtype": e.qtype,
+                "mark": e.mark,
+                "tag": e.tags,
+                "action": e.action,
+                "upstream": e.upstream,
+                "answers": e.answers,
+                "ms": e.ms,
+            })
+        })
+        .collect();
+    json!({
+        "min_ms": crate::engine::SLOW_MS,
+        "kept": engine.slow.len(),
+        "rows": rows,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// `GET /api/domains?kind=proxy|direct|block|noanswer|cache` — domains behind one
+/// of the dashboard cards, aggregated over the audit ring.
+///
+/// The ring holds the most recent `LOG_CAP` queries, so `scanned` can be smaller
+/// than the lifetime counter `total`; the page shows both.
+fn domains_json(engine: &Arc<Engine>, kind: &str, limit: usize) -> Vec<u8> {
+    struct Dom {
+        name: String,
+        qtype: &'static str,
+        count: u64,
+        last_t: u64,
+        action: &'static str,
+        upstream: String,
+        answers: String,
+    }
+
+    let mut rows: Vec<Dom> = Vec::new();
+    let mut idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut scanned = 0u64;
+    // Grouped by name **and** qtype: a name blocked as HTTPS for one reason and
+    // as A for another has to show up twice, otherwise the 类型 column lies.
+    // `rows()` is newest-first, so the first hit for a key carries the latest
+    // action / upstream / answer; only the counter needs accumulating.
+    for e in engine.logs.rows(LOG_SCAN_CAP) {
+        if action_kind(e.action) != kind {
+            continue;
+        }
+        scanned += 1;
+        let key = format!("{}\u{1}{}", e.name, e.qtype);
+        match idx.get(&key) {
+            Some(&i) => rows[i].count += 1,
+            None => {
+                idx.insert(key, rows.len());
+                rows.push(Dom {
+                    name: e.name,
+                    qtype: e.qtype,
+                    count: 1,
+                    last_t: e.t,
+                    action: e.action,
+                    upstream: e.upstream,
+                    answers: e.answers,
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.last_t.cmp(&a.last_t)));
+    rows.truncate(limit);
+
+    let s = &engine.stats;
+    let total = match kind {
+        "proxy" => s.fakeip.load(Ordering::Relaxed) + s.realip_proxy.load(Ordering::Relaxed),
+        "direct" => s.realip.load(Ordering::Relaxed),
+        "block" => s.blocked.load(Ordering::Relaxed),
+        "noanswer" => s.noanswer.load(Ordering::Relaxed),
+        "cache" => s.cache_hit.load(Ordering::Relaxed),
+        _ => 0,
+    };
+
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "qtype": d.qtype,
+                "count": d.count,
+                "last_t": d.last_t,
+                "action": d.action,
+                "upstream": d.upstream,
+                "answers": d.answers,
+            })
+        })
+        .collect();
+    json!({
+        "kind": kind,
+        "total": total,
+        "scanned": scanned,
+        "domains": idx.len(),
+        "rows": out,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// `GET /api/cache/list` — what is currently in the cache, newest first.
+fn cache_list_json(engine: &Arc<Engine>, limit: usize) -> Vec<u8> {
+    let rows: Vec<Value> = engine
+        .cache
+        .rows(limit.min(1000))
+        .into_iter()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "qtype": crate::dnsmsg::qtype_name(hickory_proto::rr::RecordType::from(r.qtype)),
+                "ttl": r.ttl_left,
+                "stale": r.stale,
+                "upstream": r.label,
+                "fakeip": r.fakeip,
+                "answers": r.answers,
+            })
+        })
+        .collect();
+    json!({ "total": engine.cache.len(), "rows": rows }).to_string().into_bytes()
+}
+
+fn top_json(engine: &Arc<Engine>, limit: usize) -> Vec<u8> {
+    let rows: Vec<Value> = engine
+        .top_domains(limit.min(200))
+        .into_iter()
+        .map(|(name, n)| json!({"name": name, "count": n}))
+        .collect();
+    Value::Array(rows).to_string().into_bytes()
+}
+
+fn rules_json(engine: &Arc<Engine>) -> Vec<u8> {
+    let store = engine.rules.load_full();
+    let mut entries: Vec<Value> = store
+        .stats
+        .iter()
+        .map(|(k, v)| json!({"name": k, "count": v}))
+        .collect();
+    for (k, v) in engine.learner.counts() {
+        entries.push(json!({"name": k, "count": v}));
+    }
+    json!({
+        "rules": entries,
+        "learned_dir": engine.cfg.rules.learn_dir,
+        "mark_tags": (1u8..=17).map(|m| json!({"mark": m, "tag": rules::mark_tag(m)})).collect::<Vec<_>>(),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn switches_json(engine: &Arc<Engine>) -> Vec<u8> {
+    json!(engine.sw.load_full().as_ref()).to_string().into_bytes()
+}
+
+fn set_switch(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let name = v.get("name").and_then(|x| x.as_str()).ok_or("missing name")?;
+    let value = v.get("value").and_then(|x| x.as_bool()).ok_or("missing value")?;
+    let mut sw = (*engine.sw.load_full()).clone();
+    sw.set(name, value)?;
+    engine.sw.store(Arc::new(sw));
+    Ok(())
+}
+
+fn match_json(engine: &Arc<Engine>, query: &str) -> Vec<u8> {
+    let name = qparam(query, "name").map(percent_decode).unwrap_or_default();
+    let (marks, tags, route) = engine.inspect(&name);
+    json!({"name": name, "marks": marks, "tags": tags, "route_v4": route})
+        .to_string()
+        .into_bytes()
+}
+
+const GROUP_NAMES: [&str; 4] = ["domestic", "foreign", "foreign_ecs", "fakeip"];
+
+fn group_label(name: &str) -> &'static str {
+    match name {
+        "domestic" => "国内",
+        "foreign" => "国外",
+        "foreign_ecs" => "国外 ECS",
+        "fakeip" => "FakeIP",
+        _ => "未知",
+    }
+}
+
+fn upstreams_json(engine: &Arc<Engine>) -> Vec<u8> {
+    let mut members = Vec::new();
+    for gname in GROUP_NAMES {
+        let Some(g) = engine.group(gname) else { continue };
+        for m in &g.members {
+            let tries = m.tries.load(Ordering::Relaxed);
+            let ok = m.ok.load(Ordering::Relaxed);
+            let fail = m.fail.load(Ordering::Relaxed);
+            let adopted = m.adopted.load(Ordering::Relaxed);
+            let ms = m.total_ms.load(Ordering::Relaxed);
+            members.push(json!({
+                "group": gname,
+                "label": group_label(gname),
+                "addr": m.target.label(),
+                "tries": tries,
+                "ok": ok,
+                "fail": fail,
+                "adopted": adopted,
+                "avg_ms": if ok > 0 { ms as f64 / ok as f64 / 1000.0 } else { 0.0 },
+            }));
+        }
+    }
+    let overridden = engine
+        .up_overrides
+        .lock()
+        .map(|o| o.groups.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let groups: Vec<Value> = GROUP_NAMES
+        .iter()
+        .map(|n| {
+            json!({
+                "name": n,
+                "label": group_label(n),
+                "concurrent": engine.group(n).map(|g| g.concurrent()).unwrap_or(0),
+                "enabled": engine.group(n).is_some(),
+                "overridden": overridden.iter().any(|x| x == n),
+            })
+        })
+        .collect();
+    json!({
+        "members": members,
+        "groups": groups,
+        "override_file": engine.cfg.upstream.override_file,
+        "overridden": !overridden.is_empty(),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// `POST /api/upstreams` — `{op:"add"|"delete"|"restore", group?, addr?}`.
+///
+/// Addresses are normalised through `parse_target` before being stored, so the
+/// value the UI shows is exactly the value that gets deleted later.
+fn edit_upstreams(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("add");
+    if op == "restore" {
+        return engine.clear_overrides();
+    }
+    let group = v.get("group").and_then(|x| x.as_str()).ok_or("缺少 group")?;
+    if !GROUP_NAMES.contains(&group) {
+        return Err(format!("未知上游组: {group}"));
+    }
+    let addr = v.get("addr").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if addr.is_empty() {
+        return Err("地址不能为空".into());
+    }
+    let mut addrs: Vec<String> = engine
+        .group(group)
+        .map(|g| g.labels())
+        .unwrap_or_default();
+    match op {
+        "add" => {
+            let normalized = crate::upstream::parse_target(&addr)
+                .map_err(|e| format!("地址格式无法识别: {e}"))?
+                .label();
+            if addrs.iter().any(|a| a == &normalized) {
+                return Err("该地址已存在".into());
+            }
+            addrs.push(normalized);
+        }
+        "delete" => {
+            let before = addrs.len();
+            addrs.retain(|a| a != &addr);
+            if addrs.len() == before {
+                return Err("未找到该地址".into());
+            }
+        }
+        other => return Err(format!("未知操作: {other}")),
+    }
+    engine.set_group_addrs(group, addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_escapes_and_plus() {
+        assert_eq!(percent_decode("bag.itunes.apple.com"), "bag.itunes.apple.com");
+        assert_eq!(percent_decode("a%2Eb"), "a.b");
+        assert_eq!(percent_decode("%E4%BB%A3%E7%90%86"), "代理");
+        assert_eq!(percent_decode("x+y"), "x y");
+        // Truncated / invalid escapes must pass through instead of panicking.
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn qparam_reads_only_the_exact_key() {
+        let q = "limit=300&q=apple&x=1";
+        assert_eq!(qparam(q, "limit"), Some("300"));
+        assert_eq!(qparam(q, "q"), Some("apple"));
+        assert_eq!(qparam(q, "qq"), None);
+        assert_eq!(qparam("", "q"), None);
+    }
+
+    #[test]
+    fn embedded_pages_are_wired_up() {
+        // The log page moved out of the dashboard: it must be embedded, carry its
+        // own search box, and the dashboard must link to it.
+        assert!(LOGS_HTML.contains("id=\"q\""));
+        assert!(LOGS_HTML.contains("/api/logs"));
+        assert!(INDEX_HTML.contains("href=\"/logs\""));
+        assert!(!INDEX_HTML.contains("id=\"logs\""), "index still renders a log table");
+    }
+
+    #[test]
+    fn log_match_covers_domain_and_meta_columns() {
+        assert!(log_matches("bag.itunes.apple.com", "geosite_cn", "直连", "223.5.5.5", "", ""));
+        assert!(log_matches("bag.itunes.apple.com", "", "直连", "", "", "itunes"));
+        // Case-insensitive on the host name.
+        assert!(log_matches("Bag.iTunes.Apple.com", "", "直连", "", "", "itunes"));
+        // Action and rule-set names are searchable too.
+        assert!(log_matches("a.com", "", "代理", "", "", "代理"));
+        assert!(log_matches("a.com", "geosite_nocn", "直连", "", "", "nocn"));
+        assert!(log_matches("a.com", "", "直连", "https://dns.google/dns-query", "", "google"));
+        assert!(!log_matches("a.com", "geosite_cn", "直连", "223.5.5.5", "", "itunes"));
+    }
+
+    #[test]
+    fn log_match_also_covers_answer_addresses() {
+        // Typing an address fragment finds every row that returned it — the
+        // fastest way to see whether a domain is being FakeIP'd.
+        assert!(log_matches("a.com", "", "代理", "", "250.0.27.21", "250.0.27"));
+        assert!(log_matches("a.com", "", "代理", "", "250.0.27.21 (+2)", "27.21"));
+        assert!(log_matches("a.com", "", "直连", "", "3000:8888:7777::b7", "::b7"));
+        // Empty answers must not match arbitrary needles.
+        assert!(!log_matches("a.com", "", "无应答", "", "", "250."));
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::action_kind;
+
+    #[test]
+    fn action_labels_map_to_the_right_card() {
+        assert_eq!(action_kind("代理"), "proxy");
+        assert_eq!(action_kind("代理(真实IP)"), "proxy");
+        assert_eq!(action_kind("直连"), "direct");
+        assert_eq!(action_kind("缓存"), "cache");
+        assert_eq!(action_kind("缓存(过期)"), "cache");
+        assert_eq!(action_kind("屏蔽类型"), "block");
+        assert_eq!(action_kind("广告屏蔽"), "block");
+        assert_eq!(action_kind("黑名单"), "block");
+        assert_eq!(action_kind("记忆无记录"), "block");
+        assert_eq!(action_kind("无应答"), "noanswer");
+        assert_eq!(action_kind("上游失败"), "other");
+        assert_eq!(action_kind("hosts"), "other");
+        // "代理" must win over "直连" only when it is really there — the label
+        // "代理(真实IP)" contains neither 直连 nor 缓存, so order is unambiguous.
+        assert_eq!(action_kind(""), "other");
+    }
+}

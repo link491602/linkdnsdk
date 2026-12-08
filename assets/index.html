@@ -1,0 +1,1100 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dnsdk</title>
+<style>
+  :root {
+    --bg: #faf9f5;
+    --surface: #ffffff;
+    --surface-2: #f5f4ed;
+    --line: #e9e5da;
+    --line-2: #d8d3c6;
+    --text: #1f1e1c;
+    --text-2: #46443d;
+    --dim: #8a857c;
+    --accent: #c96442;
+    --accent-soft: rgba(201, 100, 66, .09);
+    --ok: #3d7a58;
+    --ok-soft: rgba(61, 122, 88, .10);
+    --warn: #96701f;
+    --bad: #b0453a;
+    --bad-soft: rgba(176, 69, 58, .09);
+    --header-bg: rgba(250, 249, 245, .88);
+    --shadow: 0 1px 2px rgba(40, 33, 20, .04);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+    --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Georgia, "Songti SC", "Times New Roman", serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  [data-theme="dark"] {
+    --bg: #262624;
+    --surface: #30302e;
+    --surface-2: #383836;
+    --line: #403f3c;
+    --line-2: #4d4c48;
+    --text: #f2f0ea;
+    --text-2: #d2cfc6;
+    --dim: #9a978d;
+    --accent: #d97757;
+    --accent-soft: rgba(217, 119, 87, .14);
+    --ok: #7fbb98;
+    --ok-soft: rgba(127, 187, 152, .13);
+    --warn: #d3a75f;
+    --bad: #e08a7b;
+    --bad-soft: rgba(224, 138, 123, .13);
+    --header-bg: rgba(38, 38, 36, .88);
+    --shadow: none;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.6 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  .mono { font-family: var(--mono); }
+  .dim { color: var(--dim); }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
+
+  /* ---------- header ---------- */
+  header {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; align-items: center; gap: 10px;
+    padding: 13px 26px;
+    background: var(--header-bg);
+    backdrop-filter: saturate(180%) blur(14px);
+    -webkit-backdrop-filter: saturate(180%) blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  .mark {
+    width: 22px; height: 22px; border-radius: 7px;
+    background: var(--accent); color: #fff;
+    display: grid; place-items: center; flex: 0 0 auto;
+    font-family: var(--serif); font-size: 14px; line-height: 1;
+    padding-bottom: 1px;
+  }
+  .brand {
+    font-family: var(--serif); font-size: 19.5px; font-weight: 500;
+    letter-spacing: -.015em; color: var(--text);
+  }
+  .ver {
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+    border: 1px solid var(--line-2); border-radius: 999px;
+    padding: 0 6px; line-height: 16px;
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--dim);
+    box-shadow: 0 0 0 3px var(--ok-soft); flex: 0 0 auto;
+    transition: background .2s;
+  }
+  .meta {
+    margin-left: auto; display: flex; align-items: center; gap: 9px;
+    font-size: 13px; color: var(--dim); font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden;
+  }
+  .meta .sep { color: var(--line-2); }
+  .icon-btn {
+    width: 30px; height: 30px; flex: 0 0 auto;
+    display: grid; place-items: center;
+    border: 1px solid var(--line-2); border-radius: 9px;
+    background: var(--surface); color: var(--text-2);
+    cursor: pointer; transition: background .15s, border-color .15s, color .15s;
+  }
+  .icon-btn:hover { background: var(--surface-2); color: var(--text); }
+  .icon-btn:active { transform: translateY(.5px); }
+  .icon-btn.spin svg { animation: spin .6s ease; }
+  @keyframes spin { from { transform: rotate(0) } to { transform: rotate(360deg) } }
+  /* Link to the separate log page. */
+  .navlink {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 30px; padding: 0 11px; margin-left: 2px;
+    border: 1px solid var(--line-2); border-radius: 9px;
+    background: var(--surface); color: var(--text-2);
+    font-size: 13px; text-decoration: none; white-space: nowrap;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+  .navlink:hover { background: var(--surface-2); color: var(--accent); border-color: var(--accent); }
+  @media (max-width: 1180px) { .meta .m-hide { display: none; } }
+  @media (max-width: 860px) { .navlink .txt { display: none; } .navlink { padding: 0 8px; } }
+
+  /* Floating refresh button: stays put while the page scrolls. */
+  .fab {
+    position: fixed; right: 20px; top: 50%; transform: translateY(-50%);
+    width: 46px; height: 46px; border-radius: 50%;
+    border: 1px solid var(--line-2); background: var(--surface);
+    color: var(--accent); display: grid; place-items: center;
+    cursor: pointer; z-index: 40;
+    box-shadow: 0 6px 20px rgba(40, 33, 20, .16);
+    transition: background .15s, box-shadow .15s, transform .12s;
+  }
+  .fab:hover { background: var(--surface-2); box-shadow: 0 10px 26px rgba(40, 33, 20, .22); }
+  .fab:active { transform: translateY(-50%) scale(.95); }
+  .fab.spin svg { animation: spin .6s ease; }
+
+  /* ---------- layout ---------- */
+  main {
+    max-width: 1240px; margin: 0 auto;
+    padding: 20px 26px 64px;
+    display: grid; gap: 16px;
+  }
+  /* Reserve a symmetric gutter for the floating refresh button whenever the
+     content would otherwise reach it (must come after the `main` shorthand). */
+  @media (max-width: 1380px) { main { padding-left: 78px; padding-right: 78px; } }
+  @media (max-width: 760px) { main { padding-left: 26px; padding-right: 70px; } }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: var(--shadow);
+  }
+  .panel > h2 {
+    display: flex; align-items: center; gap: 9px;
+    margin: 0; padding: 12px 18px;
+    font-size: 13.5px; font-weight: 600; letter-spacing: .005em;
+    color: var(--text);
+    border-bottom: 1px solid var(--line);
+  }
+  .panel > h2 .r {
+    margin-left: auto; font-weight: 400; font-size: 12px;
+    color: var(--dim); display: flex; align-items: center; gap: 8px;
+  }
+  .pad { padding: 14px 18px; }
+
+  /* ---------- stat grid ---------- */
+  .statgrid {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 1px; background: var(--line);
+  }
+  @media (max-width: 900px) { .statgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .stat { background: var(--surface); padding: 13px 17px 15px; }
+  .stat .k { font-size: 12px; color: var(--dim); }
+  .stat .v {
+    margin-top: 3px; font-size: 23px; font-weight: 600;
+    letter-spacing: -.02em; font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  .stat .v small {
+    font-size: 12px; font-weight: 400; color: var(--dim);
+    margin-left: 3px; letter-spacing: 0;
+  }
+  /* Brief terracotta flash whenever a number actually changes. */
+  .stat .v.chg { animation: chg 1.3s ease-out; }
+  /* Cards that drill down into the domain list behind the number. */
+  .stat.link { cursor: pointer; transition: background .12s ease; }
+  .stat.link:hover { background: var(--surface-2); }
+  .stat.link:hover .k { color: var(--accent); }
+  .stat.link .k::after { content: " ›"; color: var(--dim); }
+  .stat.link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }  @keyframes chg {
+    0%, 55% { color: var(--accent); }
+    100% { color: var(--text); }
+  }
+
+  /* ---------- switches ---------- */
+  .switches {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 8px; padding: 14px 18px;
+  }
+  .sw {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 11px;
+    border: 1px solid var(--line); border-radius: 10px;
+    background: var(--surface); cursor: pointer; user-select: none;
+    transition: background .15s, border-color .15s;
+  }
+  .sw:hover { background: var(--surface-2); border-color: var(--line-2); }
+  .sw .track {
+    width: 30px; height: 18px; border-radius: 999px;
+    background: var(--line-2); position: relative; flex: 0 0 auto;
+    transition: background .18s ease;
+  }
+  .sw .track::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 14px; height: 14px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .22);
+    transition: transform .18s ease;
+  }
+  .sw.on .track { background: var(--accent); }
+  .sw.on .track::after { transform: translateX(12px); }
+  .sw .lbl { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sw .key {
+    margin-left: auto; flex: 0 0 auto;
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+  }
+  /* The switchN hint is the first thing to give up on narrow screens. */
+  @media (max-width: 1200px) { .sw .key { display: none; } }
+
+  /* ---------- tables ---------- */
+  .scroll { max-height: 340px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th {
+    position: sticky; top: 0; z-index: 1;
+    text-align: left; font-weight: 500; font-size: 11.5px;
+    letter-spacing: .04em; text-transform: uppercase; color: var(--dim);
+    padding: 7px 14px; background: var(--surface-2);
+    border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  td { padding: 8px 14px; border-bottom: 1px solid var(--line); }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: var(--surface-2); }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--mono); white-space: nowrap; }
+  th.num { text-align: right; }
+  td.addr { font-family: var(--mono); font-size: 12.5px; color: var(--text-2); word-break: break-all; }
+  td.act { text-align: right; white-space: nowrap; }
+  .empty { text-align: center; color: var(--dim); padding: 22px; font-size: 13px; }
+  .glabel { font-size: 13px; color: var(--text-2); white-space: nowrap; }
+  .conc {
+    font-family: var(--mono); font-size: 10.5px; color: var(--dim);
+    border: 1px solid var(--line-2); border-radius: 5px;
+    padding: 0 4px; margin-left: 6px;
+  }
+
+  /* ---------- controls ---------- */
+  .btn {
+    font: inherit; font-size: 13px; line-height: 1.4;
+    padding: 6px 12px; border-radius: 9px;
+    border: 1px solid var(--line-2); background: var(--surface);
+    color: var(--text); cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--surface-2); }
+  .btn.primary {
+    background: var(--accent); border-color: var(--accent); color: #fff;
+  }
+  .btn.primary:hover { filter: brightness(1.07); background: var(--accent); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--dim); padding: 4px 8px; }
+  .btn.ghost:hover { background: var(--surface-2); color: var(--text); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn:disabled:hover { background: var(--surface); }
+
+  input[type=text], select {
+    font: inherit; font-size: 13px;
+    background: var(--surface); color: var(--text);
+    border: 1px solid var(--line-2); border-radius: 9px;
+    padding: 6px 10px; outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  input[type=text] { font-family: var(--mono); font-size: 12.5px; width: 100%; }
+  input[type=text]:focus, select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  input::placeholder { color: var(--dim); }
+  select { cursor: pointer; }
+
+  .adder {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 12px 18px; border-top: 1px solid var(--line);
+    background: var(--surface-2);
+  }
+  .adder input[type=text] { flex: 1 1 240px; min-width: 180px; }
+  .adder .hint { font-size: 12px; color: var(--dim); flex: 1 1 100%; }
+  .msg { font-size: 12px; min-height: 0; }
+  .msg.err { color: var(--bad); }
+  .msg.okm { color: var(--ok); }
+
+  /* ---------- pills ---------- */
+  .pill {
+    font-family: var(--mono); font-size: 11.5px; padding: 1px 6px;
+    border-radius: 6px; background: var(--surface-2);
+    border: 1px solid var(--line); color: var(--text-2);
+  }
+
+  /* ---------- rules ---------- */
+  .rule-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(216px, 1fr)); gap: 0 22px; }
+  .rule {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 5px 0; border-bottom: 1px solid var(--line);
+    font-size: 13.5px;
+  }
+  .rule-grid .rule:last-child { border-bottom: none; }
+  .rule .n { flex: 1; color: var(--text-2); }
+  .rule .c { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--dim); font-size: 12px; }
+  .rule.learned .n { color: var(--accent); }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 5px;
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
+  }
+  .legend .lg {
+    font-size: 11px; font-family: var(--mono); color: var(--dim);
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: 0 5px; white-space: nowrap;
+  }
+  .legend .lg b { color: var(--accent); font-weight: 600; margin-right: 4px; }
+
+  /* ---------- match ---------- */
+  #matchOut { margin-top: 11px; font-size: 13.5px; }
+  #matchOut .row { display: flex; gap: 10px; padding: 3px 0; align-items: baseline; }
+  #matchOut .row .k { color: var(--dim); width: 84px; flex: 0 0 auto; font-size: 13px; }
+
+  .bar { height: 5px; border-radius: 3px; background: var(--accent); opacity: .5; min-width: 2px; }
+  .hostlink { color: var(--text-2); text-decoration: none; border-bottom: 1px solid transparent; }
+  .hostlink:hover { color: var(--accent); border-bottom-color: var(--accent); }
+
+  /* ---------- modal ---------- */
+  .modal-back {
+    position: fixed; inset: 0; z-index: 100;
+    display: none; align-items: center; justify-content: center;
+    padding: 24px;
+    background: rgba(30, 25, 18, .34);
+    backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px);
+  }
+  .modal-back.on { display: flex; }
+  .modal {
+    width: 100%; max-width: 410px;
+    /* Flex 子项默认 min-width:auto，会被内部的宽表格顶到超出屏幕；这里放开。 */
+    min-width: 0;
+    background: var(--surface);
+    border: 1px solid var(--line-2); border-radius: 14px;
+    box-shadow: 0 20px 56px rgba(0, 0, 0, .24);
+    padding: 20px 22px 16px;
+    animation: pop .16s ease-out;
+  }
+  @keyframes pop { from { opacity: 0; transform: scale(.97) } to { opacity: 1; transform: none } }
+  .modal h3 { margin: 0 0 9px; font-size: 15px; font-weight: 600; }
+  .modal p { margin: 0 0 18px; font-size: 13px; line-height: 1.65; color: var(--text-2); word-break: break-all; }
+  .modal p .mono { color: var(--text); }
+  .modal-f { display: flex; justify-content: flex-end; gap: 8px; }
+  .btn.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .btn.danger:hover { background: var(--bad); filter: brightness(1.07); }
+  .modal .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------- list modal (drill-down) ---------- */
+  .modal.wide { max-width: 880px; padding: 18px 20px 14px; }
+  .lhead { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+  .lhead h3 { margin: 0; flex: 0 0 auto; }
+  .lhead .lsub { flex: 1; font-size: 12.5px; color: var(--dim); }
+  .lhead .icon-btn { flex: 0 0 auto; align-self: center; }
+  .lhead .icon-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .lscroll { max-height: 64vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+  /* 窄窗口时表格按内容宽度在弹窗内部横向滚动，而不是把弹窗顶出屏幕。 */
+  @media (max-width: 720px) {
+    .modal-back { padding: 12px; }
+    .lscroll { max-height: 58vh; }
+  }
+  .lscroll table { width: 100%; border-collapse: collapse; }
+  .lscroll th {
+    position: sticky; top: 0; z-index: 1; background: var(--surface-2);
+    font-weight: 500; font-size: 12px; color: var(--dim);
+    text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .lscroll td { padding: 7px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .lscroll tr:last-child td { border-bottom: none; }
+  .lscroll .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .lscroll .ans-cell { font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+  /* 应答列按百分比占位，否则浏览器会把富余宽度全给域名列，IP 反而被挤到换行。
+     `white-space: nowrap` 让单元格的 min-content 变成整条地址的宽度，
+     这样 `3000:8888:7777::b7` 不会被拆成两行；放不下时弹窗横向滚动。 */
+  .lscroll th.lans, .lscroll td.lans { width: 28%; }
+  /* 上游地址是一个整体（https://1.1.1.1:443/dns-query），从中间断开很难读；
+     宁可让弹窗横向滚动也不要折行。 */
+  .ups-cell { white-space: nowrap; }
+  .ans { font-size: 11.5px; color: var(--dim); margin-top: 2px; word-break: break-all; }
+
+  /* Action colouring, mirrors action_kind() in src/api.rs. */
+  .act { font-size: 12.5px; white-space: nowrap; }
+  .act.a-proxy { color: var(--accent); }
+  .act.a-direct { color: var(--ok); }
+  .act.a-block { color: var(--bad); }
+  .act.a-cache { color: var(--warn); }
+  .act.a-noanswer { color: var(--warn); }
+  .act.a-other { color: var(--dim); }
+
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 6px; border: 3px solid var(--surface); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <span class="mark">d</span>
+  <span class="brand">dnsdk</span>
+  <span class="ver" id="ver">v—</span>
+  <span class="dot" id="dot"></span>
+  <a class="navlink" href="/logs" title="打开查询日志（可搜索域名）">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    <span class="txt">查询日志</span>
+  </a>
+  <span class="meta" id="meta">连接中…</span>
+  <button class="icon-btn" id="themeBtn" title="切换亮/暗模式" aria-label="切换亮/暗模式"></button>
+</header>
+
+<main>
+  <section class="panel">
+    <div class="statgrid" id="cards"></div>
+  </section>
+
+  <section class="panel">
+    <h2>开关 <span class="r" id="swHint"></span></h2>
+    <div class="switches" id="switches"></div>
+  </section>
+
+  <section class="panel">
+    <h2>上游 <span class="r"><span id="upHint">本次运行统计</span></span></h2>
+    <div class="scroll"><table id="ups"><thead>
+      <tr>
+        <th>组</th><th>地址</th>
+        <th class="num">总查询</th>
+        <th class="num">成功</th>
+        <th class="num">失败</th>
+        <th class="num">平均</th>
+        <th class="num">采用</th>
+        <th></th>
+      </tr>
+    </thead><tbody></tbody></table></div>
+    <div class="adder">
+      <select id="upGroup"></select>
+      <input type="text" id="upAddr" placeholder="udp://223.5.5.5  或  https://dns.google/dns-query" autocomplete="off" spellcheck="false">
+      <button class="btn primary" id="upAdd">添加</button>
+      <button class="btn" id="upRestore" style="display:none">恢复 config.toml</button>
+      <span class="msg" id="upMsg"></span>
+      <span class="hint">改动写入 <span class="mono" id="ovPath">state/upstreams.json</span>，重启后依然生效；config.toml 保持原样。</span>
+      <span class="hint">并发竞速：同组同时查 N 路，<b>先返回者被采用、其余立即中止</b>，所以「成功 + 失败」可能小于「总查询」——差额就是被中止的次数。</span>
+    </div>
+  </section>
+
+  <div class="cols">
+    <section class="panel">
+      <h2>规则集 <span class="r">条目数 · 本地加载 + 自学习</span></h2>
+      <div class="pad"><div class="rule-grid" id="rules"></div></div>
+    </section>
+    <section class="panel">
+      <h2>分流调试 <span class="r">查看命中集合与走向</span></h2>
+      <div class="pad">
+        <input type="text" id="q" placeholder="例如 bag.itunes.apple.com" autocomplete="off" spellcheck="false">
+        <div id="matchOut" class="dim">输入域名后回车。</div>
+        <div class="legend" id="legend"></div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>热点域名 <span class="r">本次运行累计</span></h2>
+    <div class="scroll" style="max-height:262px"><table id="top"><thead>
+      <tr><th>域名</th><th style="width:52%"></th><th class="num">次数</th></tr>
+    </thead><tbody></tbody></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>最慢查询 <span class="r" id="slowHint">耗时 ≥ 20 ms · 由高到低</span></h2>
+    <div class="scroll" style="max-height:330px"><table id="slow"><thead>
+      <tr><th>时间</th><th>域名</th><th>类型</th><th>动作</th><th>上游</th><th class="num">耗时</th></tr>
+    </thead><tbody></tbody></table></div>
+  </section>
+</main>
+
+<button class="fab" id="refreshBtn" title="立即刷新（页面每 30 秒自动刷新一次）" aria-label="刷新">
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1"/><path d="M20.5 4.2v5.2h-5.2"/></svg>
+</button>
+
+<div class="modal-back" id="mBack">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+    <h3 id="mTitle">确认</h3>
+    <p id="mBody"></p>
+    <div class="modal-f">
+      <button class="btn" id="mCancel">取消</button>
+      <button class="btn danger" id="mOk">确认删除</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-back" id="lBack">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="lTitle">
+    <div class="lhead">
+      <h3 id="lTitle">—</h3>
+      <span class="lsub" id="lSub"></span>
+      <button class="icon-btn" id="lClose" aria-label="关闭" title="关闭">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="lscroll"><table id="lTable"><thead></thead><tbody></tbody></table></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+var $ = function (id) { return document.getElementById(id); };
+var fmt = function (n) {
+  return n >= 1e6 ? (n / 1e6).toFixed(2) + "M"
+    : n >= 1e4 ? (n / 1e3).toFixed(1) + "k"
+    : String(n);
+};
+var num = function (n, d) { return Number(n || 0).toFixed(d === undefined ? 0 : d); };
+var p2 = function (n) { return String(n).padStart(2, "0"); };
+var esc = function (s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+};
+
+/* ---------------- theme ---------------- */
+var THEME_KEY = "dnsdk.theme";
+var SUN = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.2v2.4M12 19.4v2.4M4.6 4.6l1.7 1.7M17.7 17.7l1.7 1.7M2.2 12h2.4M19.4 12h2.4M4.6 19.4l1.7-1.7M17.7 6.3l1.7-1.7"/></svg>';
+var MOON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20.5 13.3A8.6 8.6 0 1 1 10.7 3.5a6.9 6.9 0 0 0 9.8 9.8z"/></svg>';
+
+function setTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  $("themeBtn").innerHTML = t === "dark" ? SUN : MOON;
+  $("themeBtn").title = t === "dark" ? "切换到亮色" : "切换到暗色";
+}
+(function initTheme() {
+  var saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
+  if (saved !== "light" && saved !== "dark") {
+    saved = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  setTheme(saved);
+})();
+$("themeBtn").onclick = function () {
+  var next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+  setTheme(next);
+  try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+};
+
+/* ---------------- data ---------------- */
+/* 只列出真正生效的开关。cn_fakeip / prefer_ipv4 / prefer_ipv6 在原配置里
+   也是 A/B 未启用，本实现不生效，故不提供界面开关。 */
+var SWITCHES = [
+  ["block_invalid",       "屏蔽无效/黑名单",    "switch1"],
+  ["leak_mode",           "泄露模式",           "switch3"],
+  ["block_soa_ptr_https", "屏蔽 SOA/PTR/HTTPS", "switch5"],
+  ["block_aaaa",          "屏蔽 AAAA",          "switch6"],
+  ["adguard",             "去广告",             "switch7"],
+  ["cache",               "缓存",               "switch13"],
+  ["route_learning",      "自学习",             "dnsdk"]
+];
+
+async function getJSON(url, opt) {
+  var r = await fetch(url, opt);
+  var body = null;
+  try { body = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error((body && body.error) || (url + " -> " + r.status));
+  return body;
+}
+async function postJSON(url, payload) {
+  return getJSON(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+}
+
+/* ---------------- stats ---------------- */
+var lastVals = {};
+
+function renderCards(s) {
+  var hit = s.total ? (s.cache_hit / s.total * 100) : 0;
+  var items = [
+    ["总查询", fmt(s.total), ""],
+    ["QPS", num(s.qps, 2), ""],
+    ["缓存命中", num(hit, 1), "%"],
+    ["平均耗时", num(s.avg_ms, 2), "ms"],
+    ["代理", fmt(s.proxy), "", "proxy"],
+    ["直连", fmt(s.realip), "", "direct"],
+    ["屏蔽", fmt(s.blocked), "", "block"],
+    ["无应答", fmt(s.noanswer), "", "noanswer"],
+    ["上游失败", fmt(s.errors), ""],
+    ["缓存条目", fmt(s.cache_size), "", "cache"]
+  ];
+  $("cards").innerHTML = items.map(function (it) {
+    var changed = lastVals[it[0]] !== undefined && lastVals[it[0]] !== it[1];
+    lastVals[it[0]] = it[1];
+    var drill = it[3];
+    return '<div class="stat' + (drill ? " link" : "") + '"' +
+      (drill ? ' data-kind="' + drill + '" role="button" tabindex="0" title="查看明细"' : "") +
+      '><div class="k">' + it[0] + '</div><div class="v' +
+      (changed ? " chg" : "") + '">' + it[1] +
+      (it[2] ? "<small>" + it[2] + "</small>" : "") + "</div></div>";
+  }).join("");
+
+  var up = s.uptime_secs || 0;
+  var d = Math.floor(up / 86400);
+  var h = Math.floor((up % 86400) / 3600);
+  var m = Math.floor((up % 3600) / 60);
+  var sec = up % 60;
+  var uptxt = d ? d + "天" + h + "小时"
+    : h ? h + "小时" + m + "分"
+    : m ? m + "分" + sec + "秒"
+    : sec + "秒";
+  var start = new Date((s.started_at || 0) * 1000);
+  var stxt = p2(start.getMonth() + 1) + "-" + p2(start.getDate()) + " " +
+    p2(start.getHours()) + ":" + p2(start.getMinutes());
+  var now = new Date();
+
+  $("meta").innerHTML =
+    '<span class="m-hide">启动 ' + esc(stxt) + "</span>" +
+    '<span class="sep m-hide">·</span>' +
+    "<span>运行 " + esc(uptxt) + "</span>" +
+    '<span class="sep">·</span>' +
+    "<span>内存峰值 " + (s.rss_mb || 0) + " MB</span>" +
+    '<span class="sep">·</span>' +
+    "<span>更新 " + p2(now.getHours()) + ":" + p2(now.getMinutes()) + ":" + p2(now.getSeconds()) + "</span>";
+  if (s.version) $("ver").textContent = "v" + s.version;
+  $("dot").style.background = "var(--ok)";
+}
+
+function renderSwitches(sw) {
+  $("switches").innerHTML = SWITCHES.map(function (s) {
+    var on = !!sw[s[0]];
+    return '<div class="sw ' + (on ? "on" : "") + '" data-k="' + s[0] + '">' +
+      '<span class="track"></span><span class="lbl">' + s[1] + "</span>" +
+      '<span class="key">' + s[2] + "</span></div>";
+  }).join("");
+  Array.prototype.forEach.call($("switches").querySelectorAll(".sw"), function (el) {
+    el.onclick = async function () {
+      var k = el.dataset.k;
+      var value = !el.classList.contains("on");
+      el.classList.toggle("on", value);
+      try {
+        var sw2 = await postJSON("/api/switches", { name: k, value: value });
+        renderSwitches(sw2);
+        $("swHint").textContent = "";
+      } catch (e) {
+        el.classList.toggle("on", !value);
+        $("swHint").textContent = "切换失败：" + e.message;
+      }
+    };
+  });
+}
+
+/* ---------------- modal ---------------- */
+var modalResolve = null;
+
+function confirmDialog(title, bodyHTML, okText) {
+  $("mTitle").textContent = title;
+  $("mBody").innerHTML = bodyHTML;
+  $("mOk").textContent = okText || "确认";
+  $("mBack").classList.add("on");
+  return new Promise(function (resolve) {
+    modalResolve = function (v) {
+      $("mBack").classList.remove("on");
+      $("mOk").onclick = null;
+      $("mCancel").onclick = null;
+      $("mBack").onclick = null;
+      document.removeEventListener("keydown", onKey);
+      modalResolve = null;
+      resolve(v);
+    };
+    function onKey(e) {
+      // Only Escape cancels. Enter must NOT confirm — it is too easy to hit by
+      // accident and this deletes a live upstream.
+      if (e.key === "Escape") modalResolve && modalResolve(false);
+    }
+    $("mOk").onclick = function () { modalResolve && modalResolve(true); };
+    $("mCancel").onclick = function () { modalResolve && modalResolve(false); };
+    $("mBack").onclick = function (e) { if (e.target === $("mBack")) modalResolve && modalResolve(false); };
+    document.addEventListener("keydown", onKey);
+    $("mCancel").focus();
+  });
+}
+
+/* ---------------- upstreams ---------------- */
+var upReady = false;
+
+function renderUps(d) {
+  var tb = $("ups").querySelector("tbody");
+  if (!d.members.length) {
+    tb.innerHTML = '<tr><td colspan="8" class="empty">暂无上游</td></tr>';
+  } else {
+    tb.innerHTML = d.members.map(function (m) {
+      var tries = m.tries || 0;
+      var adopted = m.adopted || 0;
+      var pct = tries ? adopted / tries * 100 : 0;
+      var lat = m.ok ? m.avg_ms : 0;
+      var latCls = !lat ? "dim" : lat < 60 ? "ok" : lat < 250 ? "warn" : "bad";
+      var pctCls = !tries ? "dim" : pct >= 50 ? "ok" : pct > 0 ? "warn" : "bad";
+      return "<tr>" +
+        '<td><span class="glabel">' + esc(m.label) + "</span></td>" +
+        '<td class="addr">' + esc(m.addr) + "</td>" +
+        '<td class="num' + (tries ? "" : " dim") + '">' + fmt(tries) + "</td>" +
+        '<td class="num">' + fmt(m.ok) + "</td>" +
+        '<td class="num ' + (m.fail ? "bad" : "dim") + '">' + fmt(m.fail) + "</td>" +
+        '<td class="num ' + latCls + '">' + (lat ? num(lat, 1) + " ms" : "—") + "</td>" +
+        '<td class="num ' + pctCls + '" title="被采用 ' + adopted + " / 总查询 " + tries + '">' +
+          (tries ? num(pct, 1) + "%" : "—") + "</td>" +
+        '<td class="act"><button class="btn ghost del" data-g="' + m.group +
+          '" data-l="' + esc(m.label) + '" data-a="' + encodeURIComponent(m.addr) + '">删除</button></td>' +
+        "</tr>";
+    }).join("");
+  }
+  bindDelete();
+
+  $("upHint").textContent = d.overridden ? "已覆盖 config.toml" : "来自 config.toml";
+  $("upRestore").style.display = d.overridden ? "" : "none";
+  if (d.override_file) $("ovPath").textContent = d.override_file;
+
+  if (!upReady) {
+    $("upGroup").innerHTML = d.groups.filter(function (g) { return g.enabled; }).map(function (g) {
+      var suffix = g.concurrent > 1 ? "（并发 " + g.concurrent + "）" : "";
+      return '<option value="' + g.name + '">' + esc(g.label) + suffix + "</option>";
+    }).join("");
+    upReady = true;
+  }
+}
+
+function bindDelete() {
+  Array.prototype.forEach.call($("ups").querySelectorAll(".del"), function (btn) {
+    btn.onclick = async function () {
+      var addr = decodeURIComponent(btn.dataset.a);
+      var group = btn.dataset.g;
+      var ok = await confirmDialog(
+        "确认删除上游",
+        "将从「" + esc(btn.dataset.l) + "」组移除：<br><span class=\"mono\">" + esc(addr) +
+          "</span><br><br>立即生效，并写入 <span class=\"mono\">state/upstreams.json</span>。",
+        "确认删除"
+      );
+      if (!ok) return;
+      btn.disabled = true;
+      try {
+        var d = await postJSON("/api/upstreams", { op: "delete", group: group, addr: addr });
+        renderUps(d);
+        flash("已删除", "okm");
+      } catch (e) {
+        btn.disabled = false;
+        flash("删除失败：" + e.message, "err");
+      }
+    };
+  });
+}
+
+function flash(text, cls) {
+  var el = $("upMsg");
+  el.textContent = text;
+  el.className = "msg " + (cls || "");
+  clearTimeout(flash._t);
+  flash._t = setTimeout(function () { el.textContent = ""; el.className = "msg"; }, 4000);
+}
+
+$("upAdd").onclick = async function () {
+  var addr = $("upAddr").value.trim();
+  var group = $("upGroup").value;
+  if (!addr) { flash("请先填写地址", "err"); return; }
+  var btn = $("upAdd");
+  btn.disabled = true;
+  try {
+    var d = await postJSON("/api/upstreams", { op: "add", group: group, addr: addr });
+    renderUps(d);
+    $("upAddr").value = "";
+    flash("已添加", "okm");
+  } catch (e) {
+    flash("添加失败：" + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+};
+$("upAddr").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") $("upAdd").click();
+});
+$("upRestore").onclick = async function () {
+  var ok = await confirmDialog(
+    "恢复 config.toml 基线",
+    "将删除 <span class=\"mono\">state/upstreams.json</span>，所有上游组回到 " +
+      "<span class=\"mono\">config.toml</span> 里写死的地址。<br><br>你在界面上做过的增删会被丢弃。",
+    "确认恢复"
+  );
+  if (!ok) return;
+  try {
+    var d = await postJSON("/api/upstreams", { op: "restore" });
+    renderUps(d);
+    flash("已恢复 config.toml", "okm");
+  } catch (e) {
+    flash("恢复失败：" + e.message, "err");
+  }
+};
+
+/* ---------------- rules / top ---------------- */
+var LEARNED = { "记忆直连": 1, "记忆代理": 1, "记忆无V4": 1, "记忆无V6": 1, "特殊域名": 1 };
+
+function renderRules(d) {
+  $("rules").innerHTML = d.rules.map(function (r) {
+    var cls = LEARNED[r.name] ? "rule learned" : "rule";
+    return '<div class="' + cls + '"><span class="n">' + esc(r.name) +
+      '</span><span class="c">' + fmt(r.count) + "</span></div>";
+  }).join("");
+  if (d.mark_tags) {
+    $("legend").innerHTML = d.mark_tags.map(function (m) {
+      return '<span class="lg"><b>' + m.mark + "</b>" + esc(m.tag) + "</span>";
+    }).join("");
+  }
+}
+
+function renderTop(rows) {
+  var max = rows.length ? rows[0].count : 1;
+  $("top").querySelector("tbody").innerHTML = rows.map(function (r) {
+    return '<tr><td class="mono" style="font-size:12.5px">' +
+        '<a class="hostlink" href="/logs?q=' + encodeURIComponent(r.name) + '" title="在查询日志里搜索该域名">' +
+        esc(r.name) + "</a></td>" +
+      '<td><div class="bar" style="width:' + Math.max(1, r.count / max * 100) + '%"></div></td>' +
+      '<td class="num">' + r.count + "</td></tr>";
+  }).join("");
+}
+
+/* ---------------- slowest queries ---------------- */
+function hhmmss(t) {
+  var d = new Date(t * 1000);
+  return p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds());
+}
+
+// Mirrors action_kind() in src/api.rs — order matters, labels overlap.
+function actClass(a) {
+  if (!a) return "a-other";
+  if (a.indexOf("缓存") === 0) return "a-cache";
+  if (a.indexOf("代理") >= 0) return "a-proxy";
+  if (a.indexOf("直连") >= 0) return "a-direct";
+  if (a === "无应答") return "a-noanswer";
+  if (a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0 || a.indexOf("记忆无记录") >= 0) return "a-block";
+  return "a-other";
+}
+
+function renderSlow(d) {
+  var rows = d.rows || [];
+  $("slowHint").textContent = rows.length
+    ? "耗时 ≥ " + d.min_ms + " ms · 保留最慢 " + rows.length + " 条"
+    : "耗时 ≥ " + d.min_ms + " ms · 暂无";
+  var tb = $("slow").querySelector("tbody");
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">还没有超过 ' + d.min_ms + " ms 的查询</td></tr>";
+    return;
+  }
+  tb.innerHTML = rows.map(function (r) {
+    return "<tr>" +
+      '<td class="dim mono" style="font-size:12.5px">' + hhmmss(r.t) + "</td>" +
+      '<td class="mono" style="font-size:12.5px"><a class="hostlink" href="/logs?q=' +
+        encodeURIComponent(r.name) + '" title="在查询日志里搜索该域名">' + esc(r.name) + "</a>" +
+        (r.answers ? '<div class="ans">' + esc(r.answers) + "</div>" : "") + "</td>" +
+      '<td class="dim">' + esc(r.qtype) + "</td>" +
+      '<td><span class="act ' + actClass(r.action) + '">' + esc(r.action) + "</span></td>" +
+      '<td class="dim mono" style="font-size:12px">' + esc(r.upstream || "—") + "</td>" +
+      '<td class="num"><b>' + r.ms + "</b> ms</td></tr>";
+  }).join("");
+}
+
+async function pollSlow() {
+  try { renderSlow(await getJSON("/api/slow?limit=200")); } catch (e) {}
+}
+
+/* ---------------- drill-down list modal ---------------- */
+var listCols = 1;
+var listThCls = [];
+
+function openList(title, sub, cols) {
+  listCols = cols.length;
+  listThCls = cols.map(function (c) { return c[1] || ""; });
+  $("lTitle").textContent = title;
+  $("lSub").textContent = sub;
+  $("lTable").querySelector("thead").innerHTML = "<tr>" + cols.map(function (c) {
+    return "<th" + (c[1] ? ' class="' + c[1] + '"' : "") + ">" + c[0] + "</th>";
+  }).join("") + "</tr>";
+  $("lTable").querySelector("tbody").innerHTML = "";
+  $("lBack").classList.add("on");
+  $("lClose").focus();
+}
+
+function setListSub(t) { $("lSub").textContent = t; }
+
+function fillList(rows, empty) {
+  var tb = $("lTable").querySelector("tbody");
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="' + listCols + '" class="empty">' + (empty || "暂无数据") + "</td></tr>";
+    return;
+  }
+  tb.innerHTML = rows.map(function (r) {
+    return "<tr>" + r.map(function (cell, i) {
+      var cls = listThCls[i];
+      return "<td" + (cls ? ' class="' + cls + '"' : "") + ">" + cell + "</td>";
+    }).join("") + "</tr>";
+  }).join("");
+}
+
+function closeList() { $("lBack").classList.remove("on"); }
+
+var KIND_TITLE = { proxy: "代理", direct: "直连", block: "屏蔽", noanswer: "无应答", cache: "缓存条目" };
+
+// 拦截类查询根本没有应答、也没有上游，摆两列破折号纯属浪费宽度。
+var COL_LABEL = {
+  name: ["域名"], qtype: ["类型"], answers: ["应答", "lans"], action: ["动作"],
+  upstream: ["上游"], count: ["次数", "num"], last: ["最近"]
+};
+var COL_ORDER = {
+  proxy: ["name", "qtype", "answers", "action", "upstream", "count", "last"],
+  direct: ["name", "qtype", "answers", "action", "upstream", "count", "last"],
+  block: ["name", "qtype", "action", "count", "last"],
+  noanswer: ["name", "qtype", "action", "count", "last"]
+};
+
+function domainCell(r, key) {
+  switch (key) {
+    case "name": return '<span class="mono">' + esc(r.name) + "</span>";
+    case "qtype": return '<span class="dim">' + esc(r.qtype) + "</span>";
+    case "answers":
+      return r.answers ? '<span class="mono ans-cell">' + esc(r.answers) + "</span>"
+                       : '<span class="dim">—</span>';
+    case "action": return '<span class="act ' + actClass(r.action) + '">' + esc(r.action) + "</span>";
+    case "upstream":
+      return '<span class="dim mono ups-cell" style="font-size:12px">' + esc(r.upstream || "—") + "</span>";
+    case "count": return fmt(r.count);
+    case "last": return '<span class="dim">' + hhmmss(r.last_t) + "</span>";
+  }
+  return "";
+}
+
+async function openKind(kind) {
+  if (kind === "cache") return openCacheList();
+  var title = KIND_TITLE[kind] || kind;
+  var order = COL_ORDER[kind] || COL_ORDER.proxy;
+  openList(title, "读取中…", order.map(function (k) { return COL_LABEL[k]; }));
+  var d;
+  try {
+    d = await getJSON("/api/domains?kind=" + encodeURIComponent(kind) + "&limit=500");
+  } catch (e) {
+    setListSub("读取失败");
+    return;
+  }
+  fillList(d.rows.map(function (r) {
+    return order.map(function (k) { return domainCell(r, k); });
+  }), "没有记录");
+  var sub = "共 " + fmt(d.domains) + " 个域名 · 日志覆盖 " + fmt(d.scanned) +
+    " 次 / 本次运行累计 " + fmt(d.total) + " 次";
+  if (d.scanned < d.total) sub += " · 更早的已滚出缓冲";
+  setListSub(sub);
+}
+
+function ttlText(s) {
+  var neg = s < 0;
+  var v = Math.abs(s);
+  var txt;
+  if (v >= 86400) txt = num(v / 86400, 1).replace(/\.0$/, "") + " 天";
+  else if (v >= 3600) txt = num(v / 3600, 1).replace(/\.0$/, "") + " 小时";
+  else txt = v + " 秒";
+  return neg ? "过期 " + txt : txt;
+}
+
+async function openCacheList() {
+  openList("缓存条目", "读取中…", [["域名"], ["类型"], ["应答"], ["剩余", "num"], ["来源上游"]]);
+  var d;
+  try {
+    d = await getJSON("/api/cache/list?limit=500");
+  } catch (e) {
+    setListSub("读取失败");
+    return;
+  }
+  fillList(d.rows.map(function (r) {
+    return [
+      '<span class="mono">' + esc(r.name) + "</span>",
+      '<span class="dim">' + esc(r.qtype) + "</span>",
+      r.answers ? '<span class="mono ans-cell">' + esc(r.answers) + "</span>"
+                : '<span class="dim">—</span>',
+      '<span class="' + (r.stale ? "act a-cache" : "dim") + '">' + ttlText(r.ttl) + "</span>",
+      '<span class="dim mono" style="font-size:12px">' + esc(r.upstream || "—") + "</span>"
+    ];
+  }), "缓存是空的");
+  setListSub("共 " + fmt(d.total) + " 条 · 显示最近写入的 " + d.rows.length + " 条");
+}
+
+$("cards").addEventListener("click", function (e) {
+  var el = e.target.closest(".stat.link");
+  if (el) openKind(el.getAttribute("data-kind"));
+});
+$("cards").addEventListener("keydown", function (e) {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  var el = e.target.closest(".stat.link");
+  if (!el) return;
+  e.preventDefault();
+  openKind(el.getAttribute("data-kind"));
+});
+$("lClose").onclick = closeList;
+$("lBack").onclick = function (e) { if (e.target === $("lBack")) closeList(); };
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape" && $("lBack").classList.contains("on")) closeList();
+});
+
+async function doMatch() {
+  var name = $("q").value.trim();
+  if (!name) return;
+  var out = $("matchOut");
+  try {
+    var m = await getJSON("/api/match?name=" + encodeURIComponent(name));
+    out.className = "";
+    out.innerHTML =
+      '<div class="row"><span class="k">域名</span><span class="mono">' + esc(m.name) + "</span></div>" +
+      '<div class="row"><span class="k">命中集合</span><span>' +
+        (m.tags ? m.tags.split("|").map(function (t) { return '<span class="pill">' + esc(t) + "</span>"; }).join(" ")
+               : '<span class="dim">未命中</span>') +
+      "</span></div>" +
+      '<div class="row"><span class="k">v4 走向</span><span class="pill">' + esc(m.route_v4) + "</span></div>" +
+      '<div class="row"><span class="k">mark 位图</span><span class="mono dim">0x' + Number(m.marks).toString(16) + "</span></div>";
+  } catch (e) {
+    out.className = "bad";
+    out.textContent = "查询失败：" + e.message;
+  }
+}
+
+/* ---------------- polling ---------------- */
+async function pollStats() {
+  try {
+    var s = await getJSON("/api/stats");
+    renderCards(s);
+    renderSwitches(s.switches);
+  } catch (e) {
+    $("dot").style.background = "var(--bad)";
+    $("meta").textContent = "连接失败";
+  }
+}
+async function pollUps() {
+  try { renderUps(await getJSON("/api/upstreams")); } catch (e) {}
+}
+async function pollRest() {
+  try { renderRules(await getJSON("/api/rules")); } catch (e) {}
+  try { renderTop(await getJSON("/api/top?limit=25")); } catch (e) {}
+}
+
+$("q").addEventListener("keydown", function (e) { if (e.key === "Enter") doMatch(); });
+
+/* Deep links: /?q=<domain> (used by the 调试 button on the log page). */
+(function initFromUrl() {
+  var m = /[?&]q=([^&]*)/.exec(location.search);
+  if (!m) return;
+  var v = decodeURIComponent(m[1].replace(/\+/g, " "));
+  if (!v) return;
+  $("q").value = v;
+  doMatch();
+})();
+
+/* 30 s is deliberate: this panel is a troubleshooting tool, not a monitor.
+   The page is expected to be closed most of the time. */
+var POLL_MS = 30000;
+
+async function refreshAll() {
+  await Promise.all([pollStats(), pollUps(), pollRest(), pollSlow()]);
+}
+
+$("refreshBtn").onclick = async function () {
+  var b = $("refreshBtn");
+  b.classList.remove("spin");
+  void b.offsetWidth;   // restart the animation
+  b.classList.add("spin");
+  await refreshAll();
+};
+
+// Coming back to a backgrounded tab should show fresh numbers right away.
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden) refreshAll();
+});
+
+refreshAll();
+setInterval(function () { if (!document.hidden) refreshAll(); }, POLL_MS);
+</script>
+</body>
+</html>
