@@ -4,6 +4,46 @@
 
 ---
 
+## 0.1.11（2026-12-08）
+
+**第三方复审（基于 `e1df38d`）的核实结果。** 五条 P0/P1 里两条是误报、一条部分成立，
+只修了真正成立的三条；同时纠正了复审开头那串「已完成」里的三处虚构（见下）。
+
+1. **缓存淘汰不再全表排序（真，但频率被夸大 1 万倍）。** `evict` 此前 `collect()`
+   克隆全表 10 万个 `Key` 后 `sort_unstable_by_key`，且全程持全局缓存锁。复审说
+   「每次 miss 都触发」不成立——`drop_n = over + target/10 + 1 ≈ 10002`，实际是每
+   约 1 万次插入触发一次。但那次确实卡 30–80 ms，改为
+   `select_nth_unstable_by_key`：只挑最冷的 `drop_n` 个，O(N) 取代 O(N log N)，
+   比较次数从约 170 万降到 10 万。批量摊销策略保持不变。
+2. **切换策略类开关后清缓存（真）。** `set_switch` 此前只 `sw.store()`，已缓存的
+   报文继续按旧策略返回，要等 TTL 过期 + 3 天 lazy 窗口才生效，面板看起来像「开关
+   没反应」。现在 `leak_mode` / `block_invalid` / `block_aaaa` /
+   `block_soa_ptr_https` / `adguard` 变更后 `cache.flush()`，并在日志里记条数。
+   `cache` / `route_learning` / `prefer_*` 不影响已存答案，不清。
+3. **`dump` 串行化（真）。** 临时文件名固定为 `path.with_extension("tmp")`，定时
+   落盘、`/api/cache/save`、退出落盘三者撞上会互相写坏。新增 `dump_lock: Mutex<()>`
+   只串行化 `dump`，查询路径完全不碰这把锁。
+4. **新增 2 条测试**：`eviction_under_pressure_keeps_the_hot_and_the_new`（多轮淘汰下
+   热点与新条目都必须存活）、`concurrent_dumps_do_not_corrupt_the_file`（4 线程并发
+   落盘后文件仍能完整 `load` 回来）。共 37 个测试。
+
+**复审中判定为误报、没有改动的部分**（记下来免得以后再被「修」一遍）：
+
+- `path_other` 优先级「写反」——实际 `other_side()` 是 `REALIP → GREY → WHITE →
+  CUSNOCN → CUSCN → GEOSITE_NOCN → GEOSITE_CN → LEARNED_FAKEIP → LEARNED_REALIP`，
+  与 `route_v4` 逐位一致。复审贴的那段代码不在仓库里。
+- `foreign_ecs` 混入 `1.1.1.1` 且 `concurrent = 2`——实际是 `concurrent = 1` +
+  只有 `8.8.8.8` 一个成员，运行实例的 `/api/upstreams` 也是这么显示的。
+- `api_rule_file_put` / `api_learn_delete` 不清缓存——这两个接口不存在，路由表里没有。
+- `inflight` 需要 RAII 守卫——`RefreshSlot` + `impl Drop` 早就做了。
+
+**复审开头「已完成」列表里的三处虚构**：`tls://` DoT 实现（`Target` 没有 `Tls`
+变体，0.1.10 只是删掉了文档里的假描述）、AdGuard `@@||` 例外放行（只删了没人读的
+`allow` 死代码）、异步日志线程（`logging::log` 仍是同步写盘）。三项都没有实现，
+不要按「已支持」来用。
+
+---
+
 ## 0.1.10（2026-12-08）
 
 **按第三方审查（commit `2765799`）的核实结果修复 P0/P1。**
