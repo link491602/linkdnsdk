@@ -55,7 +55,7 @@ PY
 | `src/rules.rs` | 规则引擎：`.srs` + 文本列表 + AdGuard + geoip | **高**（语义核心） |
 | `src/srs.rs` | sing-box `.srs` 二进制解析（LOUDS 前缀树） | 高 |
 | `src/engine.rs` | 分流流水线：类型屏蔽 → 黑名单 → 缓存 → 路由 → 学习 | **高** |
-| `src/upstream.rs` | UDP / TCP / DoT / DoH / SOCKS5，并发竞速取首个成功 | 中 |
+| `src/upstream.rs` | UDP / TCP / DoH / SOCKS5，并发竞速取首个**可用**应答 | 中 |
 | `src/cache.rs` | LRU + 懒过期 + `DRC2` 二进制落盘 | 中（格式兼容） |
 | `src/learn.rs` | 自学习列表，原子写盘 | 中 |
 | `src/dnsmsg.rs` | 报文工具：CNAME 剥离、TTL、ECS、UDP 截断 | 中 |

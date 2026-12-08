@@ -4,6 +4,80 @@
 
 ---
 
+## 0.1.10（2026-12-08）
+
+**按第三方审查（commit `2765799`）的核实结果修复 P0/P1。**
+审查条目逐条回代码核对过：确认为真的照单修，严重性夸大的按实际影响修，
+用词不准的（「锁序倒置」其实是内存与磁盘不一致）在下面注明。
+
+1. **上游异常码不再被当成成功（P0）。** `Upstream::query` 现在看 `response_code`：
+   `SERVFAIL` / `REFUSED` / `FORMERR` / `NOTIMP` 返回 `Reply { usable: false }`，
+   计入 `fail` 而不是 `ok`。`Group::query` 竞速时**异常码不抢跑**——一个 5 ms 的
+   `SERVFAIL` 不会再 `abort_all()` 掉两个正常上游；只有在没人给出可用应答时，
+   才把它当兜底返回。同时补上「`concurrent` 之外还有成员时继续尝试」，
+   此前 `take(concurrent)` 之后全挂就直接报错（当前配置 `addrs == concurrent`
+   触发不了，WebUI 加第 4 个国内上游才会暴露）。
+2. **`nov4`/`nov6` 只认可用应答（P0）。** `classify_unknown_v4/v6`、
+   `local_with_nov6`、`local_lookup`、`foreign_lookup`、`fakeip_lookup` 全部先判
+   `dnsmsg::usable()`：异常码走 `Outcome::bad_rcode`（动作记「上游异常」、不缓存、
+   不学习）。此前一次 `SERVFAIL` 会让该域名进 `nov4rule.txt` **7 天**，
+   之后 `block_invalid` 直接本地拦掉它的 `A` 或 `AAAA`。
+3. **负缓存不再 1 秒过期（P0 同根因）。** 新增 `dnsmsg::cache_ttl()`：答案段为空时
+   取 SOA MINIMUM（RFC 2308），无 SOA 用 30 s，上限 300 s。此前
+   `min_ttl().max(1)` 把每个 NXDOMAIN 都压成 1 s，等于永久待在 3 天 stale 窗口里。
+4. **`:7777/:8888/:2222/:3333/:4444` 的 stale 缓存会刷新了（P0）。**
+   四个入口统一走 `Engine::spawn_refresh()`。此前只有主入口刷新，节点口命中过期缓存后
+   3 天内一直返回同一个旧 IP 且永不更新——sing-box 解析节点域名（DDNS/CDN，TTL 常见 60 s）
+   在节点迁移后会彻底卡死。
+5. **刷新做了 single-flight，且不再污染统计。** `refreshing: HashSet<Key>` 保证同一
+   key 同时只有一个刷新任务（此前 N 个并发查询 spawn N 个）。刷新任务跑在
+   `BG_REFRESH` task-local 里，`stat()` / `learn()` / `record()` 全部跳过，
+   不会重复计入「直连/代理/无应答/错误」、不会重复写学习列表、不会多出审计行。
+6. **`Cache::dump` 不再冻住整个进程（P0）。** 锁内只取快照（`Key`+`wire`+`expire`+`label`）
+   后立即释放，写入用 `BufWriter`，每次 `write_all` 的 `Result` 都向上传播，
+   全部成功才 `rename`。此前持全局锁对每条记录做 9 次无缓冲 `write_all` 并 `.ok()` 吞错——
+   10 万条时四个入口全部阻塞，写失败还会拿半截文件覆盖旧的正常 `cache.dump`。
+   返回值改成实际落盘条数（此前返回 `map.len()`，含被跳过的 FakeIP 条目）。
+7. **落盘挪出 worker 线程。** `main.rs` 定时落盘与 `/api/cache/save` 都改走
+   `spawn_blocking`。
+8. **`Cache::rows` 的解析移到锁外（P1）。** 锁内只挑最新的 `limit` 条并克隆，
+   DNS 解析与地址格式化在锁外做。此前面板一刷新就持锁反序列化 10 万条报文。
+9. **缓存淘汰改成真 LRU（P1）。** `Entry` 增加 `last_used`，`get` 命中时递增；
+   `evict` 按 `last_used` 淘汰。此前按 `stored`（写入时间）淘汰，是 FIFO，
+   满 10 万条后先踢掉的是最早写入的高频热点域名。`DRC2` 格式不变，重启后按插入序近似。
+10. **非 `A`/`AAAA` 查询按四层优先级分流（P1）。** 新增 `other_side()`，顺序与
+    `route_v4` 一致。此前 `path_other` 只看 `geosite_cn`：`whitelist` / `cuscn` 域名的
+    `MX`/`TXT`/`SRV` 会被送到 1.1.1.1，`greylist` 里但属于 `geosite_cn` 的域名仍走国内。
+11. **安全模式（`leak_mode = false`）的 `AAAA` 不再泄漏（P1）。** `classify_unknown_v6`
+    补上 `sw` 参数：先查 `foreign_ecs`，无 AAAA 再回退国内，与 v4 一致。此前无条件直连
+    `domestic`，而 macOS 对每个域名都并行发 `A`+`AAAA`，等于整份浏览记录照样进了 ISP DNS。
+12. **并发上限 + fd 上限（P1）。** `udp_loop` / `tcp_loop` 各加一个 `Semaphore`
+    （`[server] max_inflight = 512`、`max_conns = 256`），满了走背压而不是无限 `spawn`；
+    `deploy/com.dnsdk.plist` 增加 `SoftResourceLimits` / `HardResourceLimits`
+    的 `NumberOfFiles`（4096 / 8192）。macOS daemon 默认软限制 256，国内竞速一次开 3 个
+    socket，突发时很容易 `Too many open files`。UDP 收包缓冲同时提到 8 KiB。
+13. **DoH 的两个真 bug。** IPv6 字面量在拼 URL 时补回方括号（此前拼出
+    `https://2606:...::1111:443/dns-query`，非法）；`@dial_ip` 用 URL 自己的端口
+    （此前写死 443，`http://` 与自定义端口都会连错）。
+14. **TCP 客户端不再收到 `TC=1` 残包。** 上游 UDP 截断、TCP 重试又失败时，
+    此前会把截断报文原样回给 TCP 客户端——而 `TC=1` 的含义是「请改用 TCP」，
+    客户端已经在 TCP 上了，等于给了一个永远补不全的答案。现在回 `SERVFAIL`。
+15. **规则热重载会清缓存。** `POST /api/rules/reload` 返回 `flushed`。此前改完
+    `whitelist`/`greylist` 热重载，旧答案还要在剩余 TTL + 3 天 lazy 窗口内继续生效。
+16. **缓存命中扣减剩余 TTL。** `Hit.ttl_left` 由 `expire - now` 得出，`serve_hit`
+    用它改写应答 TTL。此前每次都重放原始 TTL，客户端自己的缓存周期被悄悄拉长近一倍。
+17. **上游增删先校验、再落盘、最后发布。** 此前先改 `ArcSwap` 再写 `upstreams.json`，
+    写盘失败就出现「内存里已经换了、磁盘还是旧的」，重启后静默回退。
+    （审查报告把这条叫「锁序倒置」，实际不存在锁序反转，也没有死锁风险。）
+18. **AdGuard `@@||domain^` 例外规则明确忽略。** 此前解析后塞进一个没人读的
+    `Vec`，看起来支持、实际静默失效。原版 `plugin/executable/adguard` 只建黑名单，
+    这里保持一致并写清注释。
+19. **文档纠错。** README / AGENTS / review 里的 `tls://`(DoT) 全部删掉——从未实现；
+    `cache.rs` 的「LRU」现在名副其实。
+20. 测试 35 个（新增：IPv6 DoH 方括号、`@dial_ip` 端口、LRU 淘汰、TTL 扣减、
+    落盘计数、`other_side` 优先级）。
+
+
 ## 0.1.9（2026-12-08）
 
 **恢复原版 `:4444` 调试口。**

@@ -266,8 +266,9 @@ dig @127.0.0.1 -p 53533 example.com A +short  # 直接问 sing-box 的 direct �
 再查 `$foreignecs`（`https://8.8.8.8/dns-query`，原版 socks5 `:7891`），dnsdk 对应 `foreign_ecs` 组。
 注意：本机 sing-box 只开了 `:7887` 一个 socks 入站，所以 dnsdk 默认让 `foreign_ecs` 也走 `:7887`；
 原版那条链的 `:7891` 在本机其实是不通的（mosdns 的 `:4444` 也会失败）。
-这个组在「安全模式」（`leak_mode = false`）下还会参与未知域名的首查；开着兼容模式时它只被
-`:4444` 使用。
+这个组在「安全模式」（`leak_mode = false`）下还会参与未知域名的首查——`A` 和 `AAAA`
+两条路径都算，因为 macOS 对每个域名都会并行发这两种查询，只管 `A` 等于什么都没管；
+开着兼容模式时它只被 `:4444` 使用。
 
 它们解决的是「我想知道 1.1.1.1（或带中国 ECS 的 8.8.8.8）眼里这个域名是什么，
 又不想先把它塞进 `realiplist`」这个需求。配置项：
@@ -293,7 +294,7 @@ foreign_ecs_listen = ["127.0.0.1:4444"]   # 留空 = 不开放
 | `rules.rs` | 规则引擎：`.srs` 订阅集 + 文本列表 + AdGuard + geoip，复刻 `domain_mapper` 语义 |
 | `srs.rs` | sing-box `.srs` 二进制格式解析（LOUDS 紧凑前缀树，零拷贝查询） |
 | `engine.rs` | 分流流水线：类型屏蔽 → 黑名单 → 缓存 → 按 mark 路由 → 学习 |
-| `upstream.rs` | 上游客户端：UDP / TCP / DoT / DoH / SOCKS5，并发竞速取首个成功 |
+| `upstream.rs` | 上游客户端：UDP / TCP / DoH / SOCKS5，并发竞速取首个可用应答 |
 | `cache.rs` | LRU 缓存，支持懒过期（stale 返回 + 后台刷新）与二进制落盘 |
 | `learn.rs` | 自学习列表（记忆直连/代理/无V4/无V6/特殊域名），原子写盘 |
 | `dnsmsg.rs` | 报文工具：CNAME 剥离、TTL 改写、ECS 注入、空响应构造 |
