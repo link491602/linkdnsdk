@@ -58,6 +58,13 @@ pub const fn bit(mark: u8) -> u32 {
 
 pub fn mark_tag(mark: u8) -> &'static str {
     match mark {
+        // `0` is not a set: it is what a query carries when it was answered
+        // before classification ever ran — blocked by type (`block_aaaa`,
+        // `block_soa_ptr_https`), served from a cache hit on the node / debug
+        // entries, or resolved from `hosts`. Naming it "未命中" would be a lie
+        // (nothing was matched), and the empty string is also what makes the
+        // log's highlight pick no pill instead of the wrong one.
+        0 => "",
         MARK_BLOCKLIST => "黑名单",
         MARK_NOV4 => "记忆无V4",
         MARK_NOV6 => "记忆无V6",
@@ -861,6 +868,17 @@ mod tests {
 
     fn day(y: u32) -> u32 {
         y
+    }
+
+    /// `0` means "answered before classification", not "matched nothing".
+    /// The log highlight compares pill text against this, so it must be empty
+    /// rather than "未命中" — otherwise a type-blocked row would claim a
+    /// driving set it never had.
+    #[test]
+    fn mark_zero_names_no_set() {
+        assert_eq!(mark_tag(0), "");
+        assert_eq!(mark_tag(MARK_UNKNOWN), "未命中");
+        assert_eq!(mark_tag(MARK_GREY), "灰名单");
     }
 
     #[test]
