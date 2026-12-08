@@ -54,6 +54,7 @@ dnsdk/
 │   ├── benchmark-mosdns.md         实测耗时/内存对比
 │   ├── screenshots/                界面截图（日志页、四类下钻弹窗）
 │   └── CHANGELOG.md                历史版本（README 只留当前版本）
+├── AGENTS.md                       给 AI 协作者的说明（约束、代码地图、验证配方）
 └── src/                            源码（11 个模块，约 5.4k 行）
 ```
 
