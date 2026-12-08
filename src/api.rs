@@ -173,32 +173,70 @@ async fn route(
             ("200 OK", "application/json", cache_list_json(engine, limit))
         }
         ("GET", "/api/rules") => ("200 OK", "application/json", rules_json(engine)),
-        ("POST", "/api/rules/reload") => match rules::load_store(&engine.cfg.rules) {
-            Ok((store, report)) => {
-                let n = store.stats.len();
-                engine.rules.store(Arc::new(store));
-                // Answers already in the cache were produced by the old rules.
-                // Without this, an edited whitelist/greylist keeps being ignored
-                // for the remaining TTL plus the whole 3-day lazy window.
-                let flushed = engine.cache.flush();
-                crate::log_info!(
-                    "rules reloaded: {n} sets in {}ms, {flushed} cache entries dropped",
-                    report.elapsed_ms
-                );
-                (
-                    "200 OK",
-                    "application/json",
-                    json!({"reloaded": n, "elapsed_ms": report.elapsed_ms, "flushed": flushed})
-                        .to_string()
-                        .into_bytes(),
-                )
-            }
+        ("POST", "/api/rules/reload") => match reload_rules(engine) {
+            Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
             Err(e) => (
                 "500 Internal Server Error",
                 "application/json",
                 json!({"error": e}).to_string().into_bytes(),
             ),
         },
+        ("POST", "/api/rules/toggle") => match set_srs_enabled(&engine.cfg.rules, body) {
+            Ok(()) => match reload_rules(engine) {
+                Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    json!({"error": e}).to_string().into_bytes(),
+                ),
+            },
+            Err(e) => (
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e}).to_string().into_bytes(),
+            ),
+        },
+        ("POST", "/api/rules/update") => match update_srs_set(engine, body).await {
+            Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
+            Err(e) => (
+                "500 Internal Server Error",
+                "application/json",
+                json!({"error": e}).to_string().into_bytes(),
+            ),
+        },
+        ("GET", "/api/lists") => {
+            let name = qparam(query, "name").unwrap_or("");
+            match read_list(&engine.cfg.rules, name) {
+                Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
+                Err(e) => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error": e}).to_string().into_bytes(),
+                ),
+            }
+        }
+        ("PUT", "/api/lists") => {
+            let name = qparam(query, "name").unwrap_or("");
+            match write_list(&engine.cfg.rules, name, body) {
+                Ok(v) => match reload_rules(engine) {
+                    Ok(r) => {
+                        let mut o = v;
+                        o["reload"] = r;
+                        ("200 OK", "application/json", o.to_string().into_bytes())
+                    }
+                    Err(e) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        json!({"error": e}).to_string().into_bytes(),
+                    ),
+                },
+                Err(e) => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error": e}).to_string().into_bytes(),
+                ),
+            }
+        }
         ("GET", "/api/switches") => ("200 OK", "application/json", switches_json(engine)),
         ("POST", "/api/switches") => match set_switch(engine, body) {
             Ok(()) => ("200 OK", "application/json", switches_json(engine)),
@@ -244,6 +282,14 @@ async fn route(
             engine.reset_upstreams();
             ("200 OK", "application/json", b"{\"reset\":true}".to_vec())
         }
+        // On-demand latency probe. Never scheduled: each call sends one real
+        // query per member (three of them pay a cross-border TLS handshake),
+        // so it only runs when the operator clicks 「测试延迟」.
+        ("POST", "/api/upstreams/probe") => {
+            let n = engine.probe_all_upstreams().await;
+            crate::log_info!("upstream probe: {n} members answered");
+            ("200 OK", "application/json", upstreams_json(engine))
+        }
         ("GET", "/api/match") => ("200 OK", "application/json", match_json(engine, query)),
         _ => ("404 Not Found", "application/json", b"{\"error\":\"not found\"}".to_vec()),
     }
@@ -274,6 +320,15 @@ fn stats_json(engine: &Arc<Engine>) -> Vec<u8> {
         "rss_mb": rss_mb(),
         "switches": (*engine.sw.load_full()).clone(),
         "learned": engine.learner.counts(),
+        // Per-mark tallies for the routing pie. Only non-zero marks are worth
+        // shipping; the dashboard filters again anyway.
+        "by_mark": (1u8..=17)
+            .map(|m| json!({
+                "mark": m,
+                "tag": rules::mark_tag(m),
+                "count": s.by_mark[m as usize].load(Ordering::Relaxed),
+            }))
+            .collect::<Vec<_>>(),
     });
     v.to_string().into_bytes()
 }
@@ -536,11 +591,246 @@ fn rules_json(engine: &Arc<Engine>) -> Vec<u8> {
     }
     json!({
         "rules": entries,
+        "srs_sets": srs_sets_json(cfg),
         "learned_dir": engine.cfg.rules.learn_dir,
         "mark_tags": (1u8..=17).map(|m| json!({"mark": m, "tag": rules::mark_tag(m)})).collect::<Vec<_>>(),
     })
     .to_string()
     .into_bytes()
+}
+
+/// One entry per rule set declared in `srs/*.json`.
+///
+/// The dashboard used to show only the aggregated load stats, which cannot tell
+/// a disabled set from an empty one and offers no way to switch a set on/off or
+/// refresh it. This is the raw descriptor the UI edits, so `file` + `name`
+/// together identify exactly one JSON element to rewrite.
+fn srs_sets_json(cfg: &crate::config::RulesCfg) -> Value {
+    let dir = std::path::Path::new(&cfg.dir);
+    let mut out: Vec<Value> = Vec::new();
+    for rel in &cfg.srs_config {
+        let path = dir.join(rel);
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) else { continue };
+        for item in arr.iter() {
+            out.push(json!({
+                "file": rel,
+                "name": item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "type": item.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                "files": item.get("files").cloned().unwrap_or(Value::Null),
+                "url": item.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                "enabled": item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                "auto_update": item.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false),
+                "update_interval_hours": item.get("update_interval_hours").and_then(|v| v.as_u64()).unwrap_or(24),
+                "rule_count": item.get("rule_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                "last_updated": item.get("last_updated").and_then(|v| v.as_str()).unwrap_or(""),
+            }));
+        }
+    }
+    Value::Array(out)
+}
+
+/// Reload every rule set and drop the cache. Shared by `/reload`, `/toggle`
+/// and `/update` so all three report identical numbers.
+fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> {
+    let (store, report) = rules::load_store(&engine.cfg.rules)?;
+    let n = store.stats.len();
+    engine.rules.store(Arc::new(store));
+    // Answers already in the cache were produced by the old rules; without this
+    // an edited list keeps being ignored for the remaining TTL plus the whole
+    // lazy window.
+    let flushed = engine.cache.flush();
+    crate::log_info!(
+        "rules reloaded: {n} sets in {}ms, {flushed} cache entries dropped",
+        report.elapsed_ms
+    );
+    Ok(json!({"reloaded": n, "elapsed_ms": report.elapsed_ms, "flushed": flushed}))
+}
+
+/// `POST /api/rules/toggle` — `{file, name, enabled}`.
+///
+/// Rewrites one element of the `srs/*.json` descriptor. The descriptor is the
+/// authority at boot (`only enabled:true is loaded`), so flipping the flag here
+/// survives a restart exactly like the original mosdns panel.
+fn set_srs_enabled(cfg: &crate::config::RulesCfg, body: &[u8]) -> Result<(), String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let file = v.get("file").and_then(|x| x.as_str()).ok_or("缺少 file")?;
+    let name = v.get("name").and_then(|x| x.as_str()).ok_or("缺少 name")?;
+    let enabled = v.get("enabled").and_then(|x| x.as_bool()).ok_or("缺少 enabled")?;
+    let path = std::path::Path::new(&cfg.dir).join(file);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {file}: {e}"))?;
+    let mut arr: Vec<Value> = serde_json::from_str(&text).map_err(|e| format!("parse {file}: {e}"))?;
+    let mut hit = false;
+    for item in &mut arr {
+        if item.get("name").and_then(|x| x.as_str()) == Some(name) {
+            item["enabled"] = json!(enabled);
+            hit = true;
+        }
+    }
+    if !hit {
+        return Err(format!("{file} 中没有名为 {name} 的规则集"));
+    }
+    write_json_pretty(&path, &arr)
+}
+
+/// Write `arr` as 2-space pretty JSON through a temp file + rename, so a crash
+/// mid-write cannot leave a truncated descriptor that the next boot rejects.
+fn write_json_pretty(path: &std::path::Path, arr: &[Value]) -> Result<(), String> {
+    let mut s = serde_json::to_string_pretty(arr).map_err(|e| e.to_string())?;
+    s.push('\n');
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, s.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// `POST /api/rules/update` — `{file, name}`: download the set's `url` over the
+/// configured socks5, overwrite its local file, refresh `rule_count` /
+/// `last_updated`, then reload.
+async fn update_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String> {
+    let cfg = &engine.cfg.rules;
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let file = v.get("file").and_then(|x| x.as_str()).ok_or("缺少 file")?;
+    let name = v.get("name").and_then(|x| x.as_str()).ok_or("缺少 name")?;
+    let path = std::path::Path::new(&cfg.dir).join(file);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {file}: {e}"))?;
+    let mut arr: Vec<Value> = serde_json::from_str(&text).map_err(|e| format!("parse {file}: {e}"))?;
+    let idx = arr
+        .iter()
+        .position(|x| x.get("name").and_then(|v| v.as_str()) == Some(name))
+        .ok_or_else(|| format!("{file} 中没有名为 {name} 的规则集"))?;
+    let url = arr[idx].get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if url.is_empty() {
+        return Err("该规则集没有 URL，无法在线更新".into());
+    }
+    let files: Vec<String> = match arr[idx].get("files") {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+        _ => Vec::new(),
+    };
+    if files.is_empty() {
+        return Err("该规则集没有本地文件路径".into());
+    }
+    let bytes = download(&url, &engine.cfg.upstream.foreign.socks5).await?;
+    let dir = std::path::Path::new(&cfg.dir);
+    let mut count = 0usize;
+    for rel in &files {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&p, &bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+        count = match p.extension().and_then(|e| e.to_str()) {
+            Some("srs") => crate::srs::load(&p).map(|d| d.rule_count()).unwrap_or(0),
+            _ => String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|l| {
+                    let l = l.trim();
+                    !l.is_empty() && !l.starts_with('#')
+                })
+                .count(),
+        };
+    }
+    arr[idx]["rule_count"] = json!(count);
+    arr[idx]["last_updated"] = json!(now_iso8601());
+    write_json_pretty(&path, &arr)?;
+    let report = reload_rules(engine)?;
+    Ok(json!({"updated": name, "rule_count": count, "reload": report}))
+}
+
+/// Fetch `url`, optionally through the same socks5 the foreign group uses
+/// (GitHub raw is unreachable from the mainland without it).
+async fn download(url: &str, socks5: &str) -> Result<Vec<u8>, String> {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .user_agent(concat!("dnsdk/", env!("CARGO_PKG_VERSION")));
+    if !socks5.is_empty() {
+        let p = reqwest::Proxy::all(format!("socks5h://{socks5}"))
+            .map_err(|e| format!("代理 {socks5}: {e}"))?;
+        b = b.proxy(p);
+    }
+    let c = b.build().map_err(|e| format!("http client: {e}"))?;
+    let r = c.get(url).send().await.map_err(|e| format!("下载失败: {e}"))?;
+    let status = r.status();
+    if !status.is_success() {
+        return Err(format!("下载失败: HTTP {status}"));
+    }
+    Ok(r.bytes().await.map_err(|e| format!("读取响应: {e}"))?.to_vec())
+}
+
+/// Local ISO-8601 with the machine's offset, matching what mosdns wrote.
+fn now_iso8601() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let off = tm.tm_gmtoff;
+    let sign = if off < 0 { '-' } else { '+' };
+    let a = off.abs();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        sign,
+        a / 3600,
+        (a % 3600) / 60
+    )
+}
+
+/// Map a hand-maintained list name to its file. Only names declared in the
+/// config are accepted — the API must never become an arbitrary file writer.
+fn list_path(cfg: &crate::config::RulesCfg, name: &str) -> Option<std::path::PathBuf> {
+    let files = match name {
+        "whitelist" => &cfg.txt_whitelist,
+        "greylist" => &cfg.txt_greylist,
+        "blocklist" => &cfg.txt_blocklist,
+        "realiplist" => &cfg.txt_realiplist,
+        "ddnslist" => &cfg.txt_ddnslist,
+        "direct_ip" => &cfg.txt_direct_ip,
+        _ => return None,
+    };
+    files.first().map(|f| std::path::Path::new(&cfg.dir).join(f))
+}
+
+fn count_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|l| {
+            let l = l.trim();
+            !l.is_empty() && !l.starts_with('#')
+        })
+        .count()
+}
+
+/// `GET /api/lists?name=whitelist` — raw text for the in-page editor.
+fn read_list(cfg: &crate::config::RulesCfg, name: &str) -> Result<Value, String> {
+    let p = list_path(cfg, name).ok_or_else(|| format!("未知名单: {name}"))?;
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+    Ok(json!({
+        "name": name,
+        "path": p.display().to_string(),
+        "text": text,
+        "lines": count_lines(&text),
+    }))
+}
+
+/// `PUT /api/lists?name=whitelist` — body is the new text. A timestamped
+/// `.bak` copy is left next to the original so a bad paste can be undone.
+fn write_list(cfg: &crate::config::RulesCfg, name: &str, body: &[u8]) -> Result<Value, String> {
+    let p = list_path(cfg, name).ok_or_else(|| format!("未知名单: {name}"))?;
+    let text = String::from_utf8(body.to_vec()).map_err(|_| "内容不是合法 UTF-8".to_string())?;
+    if p.exists() {
+        let stamp = crate::engine::now_secs();
+        let bak = p.with_extension(format!("txt.bak.{stamp}"));
+        let _ = std::fs::copy(&p, &bak);
+    }
+    std::fs::write(&p, text.as_bytes()).map_err(|e| format!("write {}: {e}", p.display()))?;
+    Ok(json!({"name": name, "lines": count_lines(&text), "path": p.display().to_string()}))
 }
 
 fn unix_secs(t: std::time::SystemTime) -> u64 {
@@ -710,6 +1000,7 @@ fn upstreams_json(engine: &Arc<Engine>) -> Vec<u8> {
             let fail = m.fail.load(Ordering::Relaxed);
             let adopted = m.adopted.load(Ordering::Relaxed);
             let ms = m.total_ms.load(Ordering::Relaxed);
+            let probe_us = m.probe_ms.load(Ordering::Relaxed);
             members.push(json!({
                 "group": gname,
                 "label": group_label(gname),
@@ -719,6 +1010,10 @@ fn upstreams_json(engine: &Arc<Engine>) -> Vec<u8> {
                 "fail": fail,
                 "adopted": adopted,
                 "avg_ms": if ok > 0 { ms as f64 / ok as f64 / 1000.0 } else { 0.0 },
+                // 0 = not probed yet; the UI shows "—" instead of "0 ms".
+                "probe_ms": if probe_us > 0 { json!(probe_us as f64 / 1000.0) } else { Value::Null },
+                "probe_ok": m.probe_ok.load(Ordering::Relaxed),
+                "probe_at": m.probe_at.load(Ordering::Relaxed),
             }));
         }
     }

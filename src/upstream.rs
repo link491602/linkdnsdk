@@ -124,6 +124,15 @@ pub struct Upstream {
     /// Queries whose answer was actually returned to the client (race winner).
     pub adopted: AtomicU64,
     pub total_ms: AtomicU64,
+    /// Last single-shot probe latency in microseconds. A member that always
+    /// loses the race (`tries` climbs, `ok` stays 0, `total_ms` never moves)
+    /// would otherwise show "—" in the panel even though it is reachable —
+    /// the probe is the only number those rows can honestly show.
+    pub probe_ms: AtomicU64,
+    /// Unix seconds of the last probe; 0 = never probed.
+    pub probe_at: AtomicU64,
+    /// Whether that probe got a usable answer.
+    pub probe_ok: std::sync::atomic::AtomicBool,
 }
 
 /// One member's answer, tagged with whether it is worth believing.
@@ -149,6 +158,9 @@ impl Upstream {
             fail: Default::default(),
             adopted: Default::default(),
             total_ms: Default::default(),
+            probe_ms: Default::default(),
+            probe_at: Default::default(),
+            probe_ok: Default::default(),
         }
     }
 
@@ -160,9 +172,10 @@ impl Upstream {
         }
     }
 
-    pub async fn query(&self, req: &Message) -> Result<Reply, String> {
-        self.tries.fetch_add(1, Ordering::Relaxed);
-        let started = std::time::Instant::now();
+    /// Wire-level exchange: random id, optional ECS, send, parse, retry on
+    /// truncation. Deliberately free of counters so `probe` can reuse it
+    /// without polluting `tries` / `ok` / `total_ms`.
+    async fn exchange(&self, req: &Message) -> Result<Message, String> {
         let mut m = req.clone();
         let id: u16 = rand::random();
         m.set_id(id);
@@ -172,38 +185,13 @@ impl Upstream {
         let wire = dnsmsg::encode(&m)?;
 
         let raw = match &self.target {
-            Target::Udp(addr) => match udp_exchange(*addr, &wire, self.timeout).await {
-                Ok(v) => v,
-                Err(e) => {
-                    self.fail.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
-            },
-            Target::Tcp(addr) => match tcp_exchange(*addr, &wire, self.timeout).await {
-                Ok(v) => v,
-                Err(e) => {
-                    self.fail.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
-            },
-            Target::Doh { url, .. } => match self.doh_exchange(url, wire.clone()).await {
-                Ok(v) => v,
-                Err(e) => {
-                    self.fail.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
-            },
+            Target::Udp(addr) => udp_exchange(*addr, &wire, self.timeout).await?,
+            Target::Tcp(addr) => tcp_exchange(*addr, &wire, self.timeout).await?,
+            Target::Doh { url, .. } => self.doh_exchange(url, wire.clone()).await?,
         };
 
-        let mut resp = match dnsmsg::parse(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                self.fail.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
-            }
-        };
+        let mut resp = dnsmsg::parse(&raw)?;
         if resp.id() != id {
-            self.fail.fetch_add(1, Ordering::Relaxed);
             return Err("dns: response id mismatch".into());
         }
         // Truncated UDP answer -> retry over TCP when we know the address.
@@ -222,6 +210,19 @@ impl Upstream {
             }
         }
         resp.set_id(req.id());
+        Ok(resp)
+    }
+
+    pub async fn query(&self, req: &Message) -> Result<Reply, String> {
+        self.tries.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let resp = match self.exchange(req).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.fail.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
         let usable = dnsmsg::usable(&resp);
         // An error response counts as a failure for the stats too — it is not
         // "ok" just because the packet parsed.
@@ -235,6 +236,36 @@ impl Upstream {
             Ordering::Relaxed,
         );
         Ok(Reply { msg: resp, usable })
+    }
+
+    /// Single-shot latency probe, outside the race and outside the counters.
+    ///
+    /// Only the probe columns move; `tries`/`ok`/`total_ms` stay untouched so
+    /// the race statistics keep meaning what they say.
+    pub async fn probe(&self, qname: &str) -> Option<u32> {
+        use hickory_proto::op::{MessageType, OpCode, Query};
+        use hickory_proto::rr::{Name, RecordType};
+        let name = Name::from_ascii(qname).ok()?;
+        let mut m = Message::new();
+        m.set_id(rand::random());
+        m.set_message_type(MessageType::Query);
+        m.set_op_code(OpCode::Query);
+        m.set_recursion_desired(true);
+        let mut q = Query::new();
+        q.set_name(name);
+        q.set_query_type(RecordType::A);
+        m.add_query(q);
+
+        let started = std::time::Instant::now();
+        let ok = match self.exchange(&m).await {
+            Ok(r) => dnsmsg::usable(&r),
+            Err(_) => false,
+        };
+        let us = started.elapsed().as_micros() as u64;
+        self.probe_ms.store(us, Ordering::Relaxed);
+        self.probe_at.store(crate::engine::now_secs(), Ordering::Relaxed);
+        self.probe_ok.store(ok, Ordering::Relaxed);
+        Some(us as u32)
     }
 
     async fn doh_exchange(&self, url: &str, wire: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -384,6 +415,27 @@ pub struct Group {
 }
 
 impl Group {
+    /// Probe every member in parallel and wait for all of them.
+    ///
+    /// Called only from the panel's 「测试延迟」 button. A member that always
+    /// loses the race never accumulates `total_ms`, so without this its row
+    /// would show "—" forever. Deliberately **not** scheduled: each call costs
+    /// one real query per member, and the 3 DoH members pay a TLS handshake.
+    pub async fn probe_all(&self, qname: &'static str) -> usize {
+        let mut set = JoinSet::new();
+        for m in &self.members {
+            let m = m.clone();
+            set.spawn(async move { m.probe(qname).await });
+        }
+        let mut n = 0;
+        while let Some(r) = set.join_next().await {
+            if matches!(r, Ok(Some(_))) {
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn from_cfg(name: &str, cfg: &GroupCfg) -> Result<Self, String> {
         if cfg.addrs.is_empty() {
             return Err(format!("upstream group {name}: no addresses"));

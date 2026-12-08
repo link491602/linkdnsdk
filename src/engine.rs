@@ -245,6 +245,10 @@ pub struct Stats {
     pub errors: AtomicU64,
     pub latency_ms: AtomicU64,
     pub latency_n: AtomicU64,
+    /// Answers per winning mark (index = mark number 0..=17). The dashboard's
+    /// 「分流结果统计」 pie reads this; the tag string of a row is derived from
+    /// the same number, so the two can never disagree.
+    pub by_mark: [AtomicU64; 18],
 }
 
 #[derive(Clone)]
@@ -1293,6 +1297,11 @@ impl Engine {
         let ms = ctx.t0.elapsed().as_millis() as u32;
         self.stats.latency_ms.fetch_add(ms as u64, Ordering::Relaxed);
         self.stats.latency_n.fetch_add(1, Ordering::Relaxed);
+        // Per-mark tally for the routing pie. `mark` is the same number that
+        // `route_v4`/`route_v6` picked, so the pie and the log rows agree.
+        if (mark as usize) < self.stats.by_mark.len() {
+            self.stats.by_mark[mark as usize].fetch_add(1, Ordering::Relaxed);
+        }
         self.record(LogEntry {
             t: now_secs(),
             name: ctx.name.clone(),
@@ -1309,6 +1318,27 @@ impl Engine {
 
     pub fn uptime(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// Probe every upstream once, for the latency column.
+    ///
+    /// A member that always loses the race never accumulates `total_ms`, so the
+    /// panel would show "—" for a perfectly healthy resolver. This runs a
+    /// single real query per member on demand (the panel's 「测试延迟」 button)
+    /// and leaves the race counters untouched. It is **not** scheduled: each
+    /// call costs real queries, three of them a cross-border TLS handshake.
+    pub async fn probe_all_upstreams(&self) -> usize {
+        let mut set = tokio::task::JoinSet::new();
+        for name in ["domestic", "foreign", "foreign_ecs", "fakeip"] {
+            if let Some(g) = self.group(name) {
+                set.spawn(async move { g.probe_all("www.qq.com").await });
+            }
+        }
+        let mut n = 0;
+        while let Some(r) = set.join_next().await {
+            n += r.unwrap_or(0);
+        }
+        n
     }
 }
 

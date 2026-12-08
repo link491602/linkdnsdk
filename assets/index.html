@@ -463,6 +463,80 @@
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 6px; border: 3px solid var(--surface); }
   ::-webkit-scrollbar-thumb:hover { background: var(--dim); }
+
+  /* ---------- routing: pie ---------- */
+  .pie-wrap { display: flex; gap: 26px; align-items: center; padding: 12px 18px 20px; flex-wrap: wrap; }
+  .pie-box { position: relative; flex: 0 0 auto; }
+  .pie-total {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; pointer-events: none;
+  }
+  .pie-total b { font-size: 19px; font-weight: 600; letter-spacing: -.2px; }
+  .pie-total span { font-size: 11px; color: var(--dim); }
+  .pie-list {
+    flex: 1 1 340px; min-width: 280px; max-height: 258px; overflow: auto;
+    display: flex; flex-direction: column; gap: 1px;
+  }
+  .pie-row { display: flex; align-items: center; gap: 9px; font-size: 13px; padding: 4px 6px; border-radius: 6px; }
+  .pie-row:hover { background: var(--surface-2); }
+  .pie-row .pdot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; }
+  .pie-row .nm { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+  .pie-row .ct { font-variant-numeric: tabular-nums; color: var(--dim); font-size: 12px; }
+  .pie-row .pc { font-variant-numeric: tabular-nums; width: 54px; text-align: right; font-size: 12.5px; }
+
+  /* ---------- routing: list editor ---------- */
+  .list-edit { display: flex; min-height: 400px; }
+  .list-nav {
+    flex: 0 0 148px; border-right: 1px solid var(--line);
+    padding: 8px 0; display: flex; flex-direction: column;
+  }
+  .list-nav button {
+    text-align: left; border: 0; background: transparent; color: var(--text-2);
+    font: inherit; font-size: 13.5px; padding: 7px 14px; cursor: pointer;
+    border-left: 2px solid transparent;
+  }
+  .list-nav button:hover { background: var(--surface-2); }
+  .list-nav button.on {
+    color: var(--accent); border-left-color: var(--accent);
+    background: var(--accent-soft); font-weight: 500;
+  }
+  .list-nav .cnt { float: right; color: var(--dim); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .list-main { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; padding: 10px 14px 14px; }
+  .list-main textarea {
+    flex: 1 1 auto; min-height: 320px; resize: vertical;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: var(--surface-2); color: var(--text);
+    font: 12.5px/1.6 var(--mono); padding: 10px 12px; outline: none;
+  }
+  .list-main textarea:focus { border-color: var(--line-2); }
+  .list-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
+  .list-foot .hint { font-size: 12px; color: var(--dim); }
+  @media (max-width: 780px) {
+    .list-edit { flex-direction: column; }
+    .list-nav {
+      flex: 0 0 auto; border-right: 0; border-bottom: 1px solid var(--line);
+      flex-direction: row; overflow-x: auto; padding: 4px 0;
+    }
+    .list-nav button { border-left: 0; border-bottom: 2px solid transparent; white-space: nowrap; }
+    .list-nav button.on { border-left: 0; border-bottom-color: var(--accent); }
+  }
+
+  /* compact switch used inside table rows */
+  .sw.mini { padding: 0; border: 0; background: transparent; }
+  .sw.mini:hover { background: transparent; }
+  .sw.mini .track { width: 30px; height: 18px; }
+  .sw.mini .track::after { width: 14px; height: 14px; }
+  .sw.mini.on .track::after { transform: translateX(12px); }
+
+  /* ---------- toast ---------- */
+  .toast {
+    position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%) translateY(10px);
+    background: var(--text); color: var(--bg); font-size: 13px; padding: 9px 18px;
+    border-radius: 9px; opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s;
+    z-index: 90; max-width: min(90vw, 520px); text-align: center;
+  }
+  .toast.on { opacity: .96; transform: translateX(-50%) translateY(0); }
+  .toast.err { background: var(--bad); color: #fff; }
 </style>
 </head>
 <body>
@@ -498,20 +572,16 @@
   </div>
 
   <div class="pane" data-pane="routing">
-  <div class="cols">
-    <section class="panel">
-      <h2>规则集 <span class="r">条目数 · 本地加载 + 自学习</span></h2>
-      <div class="pad"><div class="rule-grid" id="rules"></div></div>
-    </section>
-    <section class="panel">
-      <h2>分流调试 <span class="r">查看命中集合与走向</span></h2>
-      <div class="pad">
-        <input type="text" id="q" placeholder="例如 bag.itunes.apple.com" autocomplete="off" spellcheck="false">
-        <div id="matchOut" class="dim">输入域名后回车。</div>
-        <div class="legend" id="legend"></div>
+  <section class="panel">
+    <h2>分流结果统计 <span class="r">本次运行 · 按命中的集合</span></h2>
+    <div class="pie-wrap">
+      <div class="pie-box">
+        <svg id="pie" viewBox="0 0 120 120" width="152" height="152" aria-label="分流结果饼图"></svg>
+        <div class="pie-total"><b id="pieTotal">0</b><span>总计</span></div>
       </div>
-    </section>
-  </div>
+      <div class="pie-list" id="pieList"></div>
+    </div>
+  </section>
 
   <section class="panel">
     <h2>热点域名 <span class="r">本次运行累计</span></h2>
@@ -519,11 +589,53 @@
       <tr><th>域名</th><th style="width:52%"></th><th class="num">次数</th></tr>
     </thead><tbody></tbody></table></div>
   </section>
+
+  <section class="panel">
+    <h2>规则集 <span class="r">在线订阅 · 启停或更新后立即重载</span></h2>
+    <div class="scroll" style="max-height:430px"><table id="srs"><thead>
+      <tr>
+        <th style="width:54px">启用</th>
+        <th>名称</th>
+        <th style="width:110px">类型</th>
+        <th class="num" style="width:96px">条目数</th>
+        <th style="width:150px">上次更新</th>
+        <th class="num" style="width:76px"></th>
+      </tr>
+    </thead><tbody></tbody></table></div>
+    <div class="pad" style="padding-top:2px">
+      <span class="hint">开关写回 <span class="mono">srs/*.json</span> 的 <span class="mono">enabled</span>；「更新」按 <span class="mono">url</span> 下载（经 socks5）并覆盖本地文件，重启后依然生效。</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>名单管理 <span class="r">手工维护的文本列表 · 保存后立即重载</span></h2>
+    <div class="list-edit">
+      <div class="list-nav" id="listNav"></div>
+      <div class="list-main">
+        <textarea id="listText" spellcheck="false" placeholder="选择左侧名单后在这里编辑"></textarea>
+        <div class="list-foot">
+          <span class="hint" id="listHint"></span>
+          <button class="btn primary" id="listSave">保存</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>分流调试 <span class="r">查看命中集合与走向</span></h2>
+    <div class="pad">
+      <input type="text" id="q" placeholder="例如 bag.itunes.apple.com" autocomplete="off" spellcheck="false">
+      <div id="matchOut" class="dim">输入域名后回车。</div>
+      <div class="legend" id="legend"></div>
+    </div>
+  </section>
   </div>
 
   <div class="pane" data-pane="diag">
   <section class="panel">
-    <h2>上游 <span class="r"><span id="upHint">本次运行统计</span></span></h2>
+    <h2>上游 <span class="r"><span id="upHint">本次运行统计</span>
+      <button class="btn ghost" id="upProbe" title="对每个上游各发一次真实查询，只用于看延迟；不参与竞速，也不改变统计">测试延迟</button>
+    </span></h2>
     <div class="scroll"><table id="ups"><thead>
       <tr>
         <th>组</th><th>地址</th>
@@ -531,6 +643,7 @@
         <th class="num">成功</th>
         <th class="num">失败</th>
         <th class="num">平均</th>
+        <th class="num" title="每分钟一次单发探测，即使该上游从不被采用也有数值">探测</th>
         <th class="num">采用</th>
         <th></th>
       </tr>
@@ -543,6 +656,7 @@
       <span class="msg" id="upMsg"></span>
       <span class="hint">改动写入 <span class="mono" id="ovPath">state/upstreams.json</span>，重启后依然生效；config.toml 保持原样。</span>
       <span class="hint">并发竞速：同组同时查 N 路，<b>先返回者被采用、其余立即中止</b>，所以「成功 + 失败」可能小于「总查询」——差额就是被中止的次数。</span>
+      <span class="hint">「探测」列由右上角「测试延迟」按需触发：单发查询、不参与竞速，所以从不获胜的上游也有延迟可看；不点就不发任何包。</span>
     </div>
   </section>
 
@@ -582,6 +696,8 @@
     <div class="lscroll"><table id="lTable"><thead></thead><tbody></tbody></table></div>
   </div>
 </div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 "use strict";
@@ -647,6 +763,24 @@ async function postJSON(url, payload) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
   });
+}
+async function putText(url, text) {
+  return getJSON(url, {
+    method: "PUT",
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+    body: text
+  });
+}
+
+/* Global toast — the routing pane has no inline message slot, and `flash`
+   is wired to the diagnostics page's own `<span id="upMsg">`. */
+function toast(text, cls) {
+  var el = $("toast");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "toast on " + (cls === "err" ? "err" : "");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(function () { el.className = "toast"; }, 3200);
 }
 
 /* ---------------- stats ---------------- */
@@ -764,7 +898,7 @@ var upReady = false;
 function renderUps(d) {
   var tb = $("ups").querySelector("tbody");
   if (!d.members.length) {
-    tb.innerHTML = '<tr><td colspan="8" class="empty">暂无上游</td></tr>';
+    tb.innerHTML = '<tr><td colspan="9" class="empty">暂无上游</td></tr>';
   } else {
     tb.innerHTML = d.members.map(function (m) {
       var tries = m.tries || 0;
@@ -773,6 +907,10 @@ function renderUps(d) {
       var lat = m.ok ? m.avg_ms : 0;
       var latCls = !lat ? "dim" : lat < 60 ? "ok" : lat < 250 ? "warn" : "bad";
       var pctCls = !tries ? "dim" : pct >= 50 ? "ok" : pct > 0 ? "warn" : "bad";
+      // Probe latency exists even for members that never win the race.
+      var pr = m.probe_ms;
+      var prCls = pr == null ? "dim" : !m.probe_ok ? "bad" : pr < 60 ? "ok" : pr < 250 ? "warn" : "bad";
+      var prTitle = m.probe_at ? "上次探测 " + ago(m.probe_at) : "尚未探测，点右上角「测试延迟」";
       return "<tr>" +
         '<td><span class="glabel">' + esc(m.label) + "</span></td>" +
         '<td class="addr">' + esc(m.addr) + "</td>" +
@@ -780,6 +918,8 @@ function renderUps(d) {
         '<td class="num">' + fmt(m.ok) + "</td>" +
         '<td class="num ' + (m.fail ? "bad" : "dim") + '">' + fmt(m.fail) + "</td>" +
         '<td class="num ' + latCls + '">' + (lat ? num(lat, 1) + " ms" : "—") + "</td>" +
+        '<td class="num ' + prCls + '" title="' + prTitle + '">' +
+          (pr == null ? "—" : num(pr, 1) + " ms") + "</td>" +
         '<td class="num ' + pctCls + '" title="被采用 ' + adopted + " / 总查询 " + tries + '">' +
           (tries ? num(pct, 1) + "%" : "—") + "</td>" +
         '<td class="act"><button class="btn ghost del" data-g="' + m.group +
@@ -827,6 +967,25 @@ function bindDelete() {
   });
 }
 
+/* 「测试延迟」：按需对每个上游发一次真实查询。
+   刻意不做定时任务——3 个境外 DoH 每分钟握手一次，只为一列展示值不值得。 */
+$("upProbe").onclick = async function () {
+  var b = $("upProbe");
+  var old = b.textContent;
+  b.disabled = true;
+  b.textContent = "测试中…";
+  try {
+    var d = await postJSON("/api/upstreams/probe", {});
+    renderUps(d);
+    flash("探测完成", "okm");
+  } catch (e) {
+    flash("探测失败：" + e.message, "err");
+  } finally {
+    b.disabled = false;
+    b.textContent = old;
+  }
+};
+
 function flash(text, cls) {
   var el = $("upMsg");
   el.textContent = text;
@@ -873,9 +1032,27 @@ $("upRestore").onclick = async function () {
 };
 
 /* ---------------- rules / top ---------------- */
-/* Which rule cards are expanded, keyed by name. Kept outside the DOM so the
-   30 s poll (which rewrites innerHTML) does not collapse what you just opened. */
-var RULE_OPEN = {};
+/* Rule sets come from `srs/*.json` (switchable + updatable) while the hand
+   maintained lists are edited as raw text — same split as the original mosdns
+   panel, which is what the operator is used to. */
+var SRS_SETS = [];
+var LIST_DEFS = [
+  ["whitelist", "白名单"],
+  ["greylist", "灰名单"],
+  ["blocklist", "黑名单"],
+  ["realiplist", "!CN fakeip filter"],
+  ["ddnslist", "DDNS 域名"],
+  ["direct_ip", "直连 IP"]
+];
+var CUR_LIST = "whitelist";
+var LIST_DIRTY = false;
+var LIST_READY = false;
+/* Fixed palette: the same tag must keep the same colour across polls. */
+var PIE_COLORS = [
+  "#c96442", "#5b8def", "#3d7a58", "#c9a227", "#8b5cf6", "#2f9e8f",
+  "#b0453a", "#d97757", "#6b7280", "#e0a03a", "#7a9e3d", "#a0528b",
+  "#4a8db7", "#b06a3a", "#5a9e6f", "#8d6e63"
+];
 
 function bytesFmt(n) {
   if (!n) return "";
@@ -893,39 +1070,146 @@ function ago(ts) {
   return Math.floor(d / 86400) + " 天前";
 }
 
-function renderRules(d) {
-  $("rules").innerHTML = d.rules.map(function (r) {
-    var hasSample = r.sample && r.sample.length;
-    var meta = [bytesFmt(r.bytes), ago(r.mtime)].filter(Boolean).join(" · ");
-    if (!meta) meta = r.source === "learned" ? "运行时自动累积" : "";
-    return '<div class="rule' + (hasSample ? " expandable" : "") +
-      (RULE_OPEN[r.name] ? " open" : "") + '" data-name="' + esc(r.name) + '">' +
-      '<div class="h"><span class="n">' + esc(r.name) + "</span>" +
-      '<span class="src ' + esc(r.source || "") + '">' + esc(r.source_label || "") + "</span>" +
-      '<span class="c">' + fmt(r.count) + "</span></div>" +
-      (meta ? '<div class="m">' + esc(meta) + "</div>" : "") +
-      (hasSample ? '<div class="s mono">' + r.sample.map(esc).join("\n") + "</div>" : "") +
-      "</div>";
+function fmtTime(s) {
+  if (!s) return "—";
+  var d = new Date(s);
+  // `0001-01-01T00:00:00Z` is Go's zero time: "never updated", not a date.
+  if (isNaN(d.getTime()) || d.getFullYear() < 1970) return "—";
+  return d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate()) +
+    " " + p2(d.getHours()) + ":" + p2(d.getMinutes());
+}
+
+/* --- rule sets (srs/*.json): switchable + updatable --- */
+function renderSrs(sets) {
+  SRS_SETS = sets || [];
+  var tb = $("srs").querySelector("tbody");
+  if (!SRS_SETS.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">没有 srs 描述文件</td></tr>';
+    return;
+  }
+  tb.innerHTML = SRS_SETS.map(function (s, i) {
+    return '<tr data-i="' + i + '">' +
+      '<td><button class="sw mini' + (s.enabled ? " on" : "") + '" data-act="toggle" title="' +
+        (s.enabled ? "点击停用" : "点击启用") + '" aria-label="启用开关"><span class="track"></span></button></td>' +
+      '<td class="mono" style="font-size:12.5px">' + esc(s.name) + "</td>" +
+      '<td><span class="src">' + esc(s.type) + "</span></td>" +
+      '<td class="num">' + fmt(s.rule_count) + "</td>" +
+      '<td class="dim" style="font-size:12.5px">' + fmtTime(s.last_updated) + "</td>" +
+      '<td class="num"><button class="btn ghost" data-act="update">更新</button></td>' +
+      "</tr>";
   }).join("");
-  if (d.mark_tags) {
-    $("legend").innerHTML = d.mark_tags.map(function (m) {
-      return '<span class="lg"><b>' + m.mark + "</b>" + esc(m.tag) + "</span>";
-    }).join("");
+}
+
+$("srs").addEventListener("click", async function (e) {
+  var btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  var tr = btn.closest("tr");
+  var s = SRS_SETS[+tr.dataset.i];
+  if (!s) return;
+  var act = btn.dataset.act;
+  btn.disabled = true;
+  try {
+    if (act === "toggle") {
+      var d = await postJSON("/api/rules/toggle", { file: s.file, name: s.name, enabled: !s.enabled });
+      toast((s.enabled ? "已停用 " : "已启用 ") + s.name + " · 重载 " + d.reloaded + " 个规则集", "okm");
+    } else {
+      btn.textContent = "更新中…";
+      var u = await postJSON("/api/rules/update", { file: s.file, name: s.name });
+      toast("已更新 " + s.name + " · " + fmt(u.rule_count) + " 条", "okm");
+    }
+    await pollRest();
+  } catch (err) {
+    toast((act === "toggle" ? "切换失败：" : "更新失败：") + err.message, "err");
+    if (act === "update") btn.textContent = "更新";
+  } finally { btn.disabled = false; }
+});
+
+/* --- hand-maintained lists: raw text editor --- */
+function renderListsNav(rules) {
+  var by = {};
+  (rules || []).forEach(function (r) { by[r.name] = r; });
+  $("listNav").innerHTML = LIST_DEFS.map(function (p) {
+    var r = by[p[0]];
+    return '<button data-name="' + p[0] + '"' + (p[0] === CUR_LIST ? ' class="on"' : "") + ">" +
+      esc(p[1]) + '<span class="cnt">' + (r ? fmt(r.count) : "—") + "</span></button>";
+  }).join("");
+  // Pull the text once; later polls only refresh the counts so they never
+  // clobber what the operator is typing.
+  if (!LIST_READY) { LIST_READY = true; loadList(CUR_LIST); }
+}
+
+async function loadList(name) {
+  if (LIST_DIRTY && !confirm("当前名单还有未保存的修改，切换会丢失。继续？")) return;
+  CUR_LIST = name;
+  LIST_DIRTY = false;
+  Array.prototype.forEach.call($("listNav").children, function (b) {
+    b.classList.toggle("on", b.dataset.name === name);
+  });
+  try {
+    var d = await getJSON("/api/lists?name=" + encodeURIComponent(name));
+    $("listText").value = d.text;
+    $("listHint").textContent = d.path + " · " + d.lines + " 行";
+  } catch (e) {
+    $("listText").value = "";
+    $("listHint").textContent = "读取失败：" + e.message;
   }
 }
 
-$("rules").addEventListener("click", function (e) {
-  var el = e.target.closest(".rule");
-  if (!el || !el.classList.contains("expandable")) return;
-  var name = el.dataset.name;
-  if (RULE_OPEN[name]) {
-    delete RULE_OPEN[name];
-    el.classList.remove("open");
-  } else {
-    RULE_OPEN[name] = 1;
-    el.classList.add("open");
-  }
+$("listNav").addEventListener("click", function (e) {
+  var b = e.target.closest("button[data-name]");
+  if (b) loadList(b.dataset.name);
 });
+
+$("listText").addEventListener("input", function () { LIST_DIRTY = true; });
+
+$("listSave").onclick = async function () {
+  var btn = $("listSave");
+  btn.disabled = true;
+  try {
+    var d = await putText("/api/lists?name=" + encodeURIComponent(CUR_LIST), $("listText").value);
+    LIST_DIRTY = false;
+    $("listHint").textContent = "已保存 · " + d.lines + " 行" +
+      (d.reload ? " · 重载 " + d.reload.reloaded + " 个规则集、清空 " + d.reload.flushed + " 条缓存" : "");
+    toast("已保存 " + CUR_LIST + "（" + d.lines + " 行）", "okm");
+    await pollRest();
+  } catch (e) {
+    toast("保存失败：" + e.message, "err");
+  } finally { btn.disabled = false; }
+};
+
+/* --- routing pie: one arc per winning mark --- */
+function renderPie(rows) {
+  rows = (rows || []).filter(function (r) { return r.count > 0; })
+    .sort(function (a, b) { return b.count - a.count; });
+  var total = rows.reduce(function (s, r) { return s + r.count; }, 0);
+  var svg = $("pie");
+  if (!total) {
+    svg.innerHTML = '<circle cx="60" cy="60" r="50" fill="none" stroke="var(--line)" stroke-width="14"/>';
+    $("pieList").innerHTML = '<div class="dim" style="font-size:13px;padding:6px 4px">还没有查询。</div>';
+    $("pieTotal").textContent = "0";
+    return;
+  }
+  var R = 50, C = 2 * Math.PI * R, off = 0, seg = "";
+  rows.forEach(function (r, i) {
+    var len = r.count / total * C;
+    seg += '<circle cx="60" cy="60" r="' + R + '" fill="none" stroke="' + PIE_COLORS[i % PIE_COLORS.length] +
+      '" stroke-width="14" stroke-dasharray="' + len.toFixed(3) + " " + (C - len).toFixed(3) +
+      '" stroke-dashoffset="' + (-off).toFixed(3) + '" transform="rotate(-90 60 60)"/>';
+    off += len;
+  });
+  svg.innerHTML = seg;
+  $("pieTotal").textContent = fmt(total);
+  $("pieList").innerHTML = rows.map(function (r, i) {
+    var pct = r.count / total * 100;
+    return '<div class="pie-row"><span class="pdot" style="background:' + PIE_COLORS[i % PIE_COLORS.length] + '"></span>' +
+      '<span class="nm">' + esc(r.tag) + "</span>" +
+      '<span class="ct">' + fmt(r.count) + "</span>" +
+      '<span class="pc">' + pct.toFixed(pct < 1 ? 2 : 1) + "%</span></div>";
+  }).join("");
+}
+
+/* The old collapsible rule cards are gone: rule sets are now a table with
+   per-row switches, and the text lists are edited in the 名单管理 pane. */
 
 function renderTop(rows) {
   var max = rows.length ? rows[0].count : 1;
@@ -1144,6 +1428,7 @@ async function pollStats() {
     var s = await getJSON("/api/stats");
     renderCards(s);
     renderSwitches(s.switches);
+    renderPie(s.by_mark);
   } catch (e) {
     $("dot").style.background = "var(--bad)";
     $("meta").textContent = "连接失败";
@@ -1153,7 +1438,16 @@ async function pollUps() {
   try { renderUps(await getJSON("/api/upstreams")); } catch (e) {}
 }
 async function pollRest() {
-  try { renderRules(await getJSON("/api/rules")); } catch (e) {}
+  try {
+    var d = await getJSON("/api/rules");
+    renderSrs(d.srs_sets);
+    renderListsNav(d.rules);
+    if (d.mark_tags) {
+      $("legend").innerHTML = d.mark_tags.map(function (m) {
+        return '<span class="lg"><b>' + m.mark + "</b>" + esc(m.tag) + "</span>";
+      }).join("");
+    }
+  } catch (e) {}
   try { renderTop(await getJSON("/api/top?limit=25")); } catch (e) {}
 }
 
