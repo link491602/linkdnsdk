@@ -49,5 +49,22 @@
 
     <key>ProcessType</key>
     <string>Interactive</string>
+
+    <!--
+      文件描述符上限。launchd 服务的默认软限制是 256，而每个在途查询至少占一个
+      socket（国内上游竞速一次开 3 个），突发流量很容易打满并报 Too many open
+      files。SoftResourceLimits 由程序自己按需提升（配合 server.max_inflight），
+      HardResourceLimits 是它提升时不可越过的天花板。
+    -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>8192</integer>
+    </dict>
 </dict>
 </plist>

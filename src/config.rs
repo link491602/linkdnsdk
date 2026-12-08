@@ -98,6 +98,15 @@ pub struct ServerCfg {
     pub tcp_idle_secs: u64,
     #[serde(default = "d_rcvbuf")]
     pub udp_recv_buffer: usize,
+    /// Queries allowed in flight per UDP listener. Each one holds at least one
+    /// socket (three for a `domestic` race), and a macOS daemon starts with a
+    /// 256-file soft limit — an unbounded `spawn` per datagram walks straight
+    /// into `Too many open files`.
+    #[serde(default = "d_max_inflight")]
+    pub max_inflight: usize,
+    /// Concurrent TCP client connections per listener.
+    #[serde(default = "d_max_conns")]
+    pub max_conns: usize,
 }
 
 impl Default for ServerCfg {
@@ -109,6 +118,8 @@ impl Default for ServerCfg {
             foreign_ecs_listen: Vec::new(),
             tcp_idle_secs: d_tcp_idle(),
             udp_recv_buffer: d_rcvbuf(),
+            max_inflight: d_max_inflight(),
+            max_conns: d_max_conns(),
         }
     }
 }
@@ -123,6 +134,12 @@ fn d_tcp_idle() -> u64 {
 }
 fn d_rcvbuf() -> usize {
     1 << 20
+}
+fn d_max_inflight() -> usize {
+    512
+}
+fn d_max_conns() -> usize {
+    256
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -272,6 +272,8 @@ async fn run(cfg_path: PathBuf) {
 
     // ---- listeners ----
     let mut handles = Vec::new();
+    let inflight = cfg.server.max_inflight.max(1);
+    let conns = cfg.server.max_conns.max(1);
     for spec in cfg.server.listen.iter() {
         for sa in expand_listen(spec) {
             spawn_udp(
@@ -279,6 +281,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::Main,
                 cfg.server.udp_recv_buffer,
+                inflight,
                 &mut handles,
             );
             spawn_tcp(
@@ -286,6 +289,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::Main,
                 cfg.server.tcp_idle_secs,
+                conns,
                 &mut handles,
             );
         }
@@ -297,6 +301,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::Node,
                 cfg.server.udp_recv_buffer,
+                inflight,
                 &mut handles,
             );
             spawn_tcp(
@@ -304,6 +309,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::Node,
                 cfg.server.tcp_idle_secs,
+                conns,
                 &mut handles,
             );
         }
@@ -316,6 +322,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::Foreign,
                 cfg.server.udp_recv_buffer,
+                inflight,
                 &mut handles,
             );
             spawn_tcp(
@@ -323,6 +330,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::Foreign,
                 cfg.server.tcp_idle_secs,
+                conns,
                 &mut handles,
             );
         }
@@ -336,6 +344,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::ForeignEcs,
                 cfg.server.udp_recv_buffer,
+                inflight,
                 &mut handles,
             );
             spawn_tcp(
@@ -343,6 +352,7 @@ async fn run(cfg_path: PathBuf) {
                 engine.clone(),
                 Entry::ForeignEcs,
                 cfg.server.tcp_idle_secs,
+                conns,
                 &mut handles,
             );
         }
@@ -378,9 +388,13 @@ async fn run(cfg_path: PathBuf) {
             loop {
                 tokio::time::sleep(Duration::from_secs(dump_every)).await;
                 let p = PathBuf::from(&dump_path);
-                match e.cache.dump(&p) {
-                    Ok(n) => log_info!("cache dumped: {n} entries"),
-                    Err(err) => log_warn!("cache dump failed: {err}"),
+                let e2 = e.clone();
+                // Serialising a 100k-entry cache is tens of thousands of writes;
+                // on a worker thread it would stall every query behind it.
+                match tokio::task::spawn_blocking(move || e2.cache.dump(&p)).await {
+                    Ok(Ok(n)) => log_info!("cache dumped: {n} entries"),
+                    Ok(Err(err)) => log_warn!("cache dump failed: {err}"),
+                    Err(err) => log_warn!("cache dump task failed: {err}"),
                 }
             }
         });
@@ -395,11 +409,17 @@ async fn run(cfg_path: PathBuf) {
         });
     }
 
+    let members = engine.domestic.load().members.len()
+        + engine.foreign.load().members.len()
+        + engine.fakeip.load().members.len()
+        + engine
+            .foreign_ecs
+            .load()
+            .as_ref()
+            .map(|g| g.members.len())
+            .unwrap_or(0);
     log_info!(
-        "ready: {} upstream members, cache size {}",
-        engine.domestic.load().members.len()
-            + engine.foreign.load().members.len()
-            + engine.fakeip.load().members.len(),
+        "ready: {members} upstream members, cache size {}",
         engine.cache.len()
     );
 
@@ -495,12 +515,14 @@ fn spawn_udp(
     engine: Arc<Engine>,
     entry: Entry,
     rcvbuf: usize,
+    max_inflight: usize,
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
     match make_udp(sa, rcvbuf) {
         Ok(sock) => {
             log_info!("udp listening on {sa}");
-            handles.push(tokio::spawn(udp_loop(Arc::new(sock), engine, entry)));
+            let sem = Arc::new(tokio::sync::Semaphore::new(max_inflight));
+            handles.push(tokio::spawn(udp_loop(Arc::new(sock), engine, entry, sem)));
         }
         Err(e) => log_warn!("{e}"),
     }
@@ -511,19 +533,28 @@ fn spawn_tcp(
     engine: Arc<Engine>,
     entry: Entry,
     idle: u64,
+    max_conns: usize,
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
     match make_tcp(sa) {
         Ok(listener) => {
             log_info!("tcp listening on {sa}");
-            handles.push(tokio::spawn(tcp_loop(listener, engine, entry, idle)));
+            let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+            handles.push(tokio::spawn(tcp_loop(listener, engine, entry, idle, sem)));
         }
         Err(e) => log_warn!("{e}"),
     }
 }
 
-async fn udp_loop(sock: Arc<UdpSocket>, engine: Arc<Engine>, entry: Entry) {
-    let mut buf = vec![0u8; 4096];
+async fn udp_loop(
+    sock: Arc<UdpSocket>,
+    engine: Arc<Engine>,
+    entry: Entry,
+    sem: Arc<tokio::sync::Semaphore>,
+) {
+    // 8 KiB covers any realistic query (EDNS options included). A request that
+    // fills the buffer would be a datagram we cannot parse anyway.
+    let mut buf = vec![0u8; 8192];
     loop {
         match sock.recv_from(&mut buf).await {
             Ok((n, peer)) => {
@@ -531,9 +562,17 @@ async fn udp_loop(sock: Arc<UdpSocket>, engine: Arc<Engine>, entry: Entry) {
                     continue;
                 }
                 let data = buf[..n].to_vec();
+                // Backpressure rather than one task per datagram: a browser
+                // restoring 200 tabs, or a resolver retry storm, would otherwise
+                // spawn hundreds of sockets at once and hit the fd limit.
+                let permit = match sem.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return,
+                };
                 let e = engine.clone();
                 let s = sock.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let req = match dnsmsg::parse(&data) {
                         Ok(r) => r,
                         Err(_) => return,
@@ -554,13 +593,24 @@ async fn udp_loop(sock: Arc<UdpSocket>, engine: Arc<Engine>, entry: Entry) {
     }
 }
 
-async fn tcp_loop(listener: TcpListener, engine: Arc<Engine>, entry: Entry, idle_secs: u64) {
+async fn tcp_loop(
+    listener: TcpListener,
+    engine: Arc<Engine>,
+    entry: Entry,
+    idle_secs: u64,
+    conns: Arc<tokio::sync::Semaphore>,
+) {
     let idle = Duration::from_secs(idle_secs.max(5));
     loop {
         match listener.accept().await {
             Ok((mut sock, _peer)) => {
+                let permit = match conns.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return,
+                };
                 let e = engine.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     loop {
                         let mut len = [0u8; 2];
                         match tokio::time::timeout(idle, sock.read_exact(&mut len)).await {
@@ -583,6 +633,14 @@ async fn tcp_loop(listener: TcpListener, engine: Arc<Engine>, entry: Entry, idle
                             Err(_) => break,
                         };
                         let resp = e.handle(req, entry).await;
+                        // TC=1 only means "retry over TCP" — a client that is
+                        // already on TCP has nowhere left to go, so a truncated
+                        // body would be a partial answer it can never complete.
+                        let resp = if resp.truncated() {
+                            dnsmsg::servfail(&resp)
+                        } else {
+                            resp
+                        };
                         let wire = match dnsmsg::encode(&resp) {
                             Ok(w) => w,
                             Err(_) => break,

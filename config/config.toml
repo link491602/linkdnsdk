@@ -31,6 +31,12 @@ foreign_listen = ["127.0.0.1:3333"]
 foreign_ecs_listen = ["127.0.0.1:4444"]
 tcp_idle_secs = 60
 udp_recv_buffer = 1048576
+# 每个 UDP 监听口允许同时在途的查询数。每次查询至少占一个 socket（国内竞速是 3 个），
+# 而 launchd 服务的默认文件描述符软限制只有 256 —— 不限流时浏览器恢复几十个标签页
+# 就能把 fd 打满，报 Too many open files。满了以后 recv 循环会等待（背压），不丢包。
+max_inflight = 512
+# 每个 TCP 监听口允许的并发连接数。
+max_conns = 256
 
 [rules]
 # 自持数据目录：规则、订阅集、AdGuard 规则全部来自这里，运行时不引用 /Applications/mosdns。
