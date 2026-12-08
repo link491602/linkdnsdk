@@ -511,13 +511,28 @@ fn top_json(engine: &Arc<Engine>, limit: usize) -> Vec<u8> {
 
 fn rules_json(engine: &Arc<Engine>) -> Vec<u8> {
     let store = engine.rules.load_full();
+    let cfg = &engine.cfg.rules;
     let mut entries: Vec<Value> = store
         .stats
         .iter()
-        .map(|(k, v)| json!({"name": k, "count": v}))
+        .map(|(k, v)| {
+            let mut o = rule_meta(k, cfg);
+            o["name"] = json!(k);
+            o["count"] = json!(v);
+            o
+        })
         .collect();
     for (k, v) in engine.learner.counts() {
-        entries.push(json!({"name": k, "count": v}));
+        entries.push(json!({
+            "name": k,
+            "count": v,
+            "source": "learned",
+            "source_label": "自学习",
+            "path": "",
+            "bytes": 0,
+            "mtime": 0,
+            "sample": [],
+        }));
     }
     json!({
         "rules": entries,
@@ -528,8 +543,113 @@ fn rules_json(engine: &Arc<Engine>) -> Vec<u8> {
     .into_bytes()
 }
 
+fn unix_secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Where one rule set comes from, how big its backing file is, when it was last
+/// written, and a short sample of what is inside.
+///
+/// The panel used to show a bare count, which cannot tell a hand-maintained
+/// whitelist from a 27k-entry `srs` dump. Paths come from the config, never
+/// hard-coded, so a relocated data dir keeps working.
+fn rule_meta(name: &str, cfg: &crate::config::RulesCfg) -> Value {
+    // (source id, label, backing files relative to `rules.dir`, sample it?)
+    let (source, label, files, sampled): (&str, &str, Vec<String>, bool) = match name {
+        "whitelist" => ("txt", "本地文本", cfg.txt_whitelist.clone(), true),
+        "greylist" => ("txt", "本地文本", cfg.txt_greylist.clone(), true),
+        "blocklist" => ("txt", "本地文本", cfg.txt_blocklist.clone(), true),
+        "realiplist" => ("txt", "本地文本", cfg.txt_realiplist.clone(), true),
+        "ddnslist" => ("txt", "本地文本", cfg.txt_ddnslist.clone(), true),
+        "direct_ip" => ("txt", "本地文本", cfg.txt_direct_ip.clone(), true),
+        "adguard" => ("adguard", "AdGuard", vec![cfg.adguard_dir.clone()], false),
+        "geosite_cn" | "geosite_nocn" | "geoip_cn" | "cuscn" | "cusnocn" => {
+            ("srs", "订阅集", vec!["srs".to_string()], false)
+        }
+        _ => ("learned", "自学习", Vec::new(), false),
+    };
+
+    let root = std::path::Path::new(&cfg.dir);
+    let mut bytes = 0u64;
+    let mut mtime = 0u64;
+    let mut sample: Vec<String> = Vec::new();
+    let mut shown_path = String::new();
+
+    for rel in &files {
+        let p = root.join(rel);
+        let md = match std::fs::metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if shown_path.is_empty() {
+            shown_path = rel.clone();
+        }
+        if md.is_dir() {
+            // Directories (`adguard/`, `srs/`) are reported as a whole: the
+            // panel only needs "how much and how fresh", not a file breakdown.
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                for e in rd.flatten() {
+                    if let Ok(m) = e.metadata() {
+                        bytes += m.len();
+                        if let Ok(t) = m.modified() {
+                            mtime = mtime.max(unix_secs(t));
+                        }
+                    }
+                }
+            }
+        } else {
+            bytes += md.len();
+            if let Ok(t) = md.modified() {
+                mtime = mtime.max(unix_secs(t));
+            }
+            // Small hand-maintained lists only. Reading a 1 MB geosite dump on
+            // every 30 s poll would be pointless work.
+            if sampled && sample.len() < 20 && md.len() < 256 * 1024 {
+                if let Ok(txt) = std::fs::read_to_string(&p) {
+                    for line in txt.lines() {
+                        let l = line.trim();
+                        if l.is_empty() || l.starts_with('#') {
+                            continue;
+                        }
+                        if sample.len() >= 20 {
+                            break;
+                        }
+                        sample.push(l.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    json!({
+        "source": source,
+        "source_label": label,
+        "path": shown_path,
+        "bytes": bytes,
+        "mtime": mtime,
+        "sample": sample,
+    })
+}
+
 fn switches_json(engine: &Arc<Engine>) -> Vec<u8> {
-    json!(engine.sw.load_full().as_ref()).to_string().into_bytes()
+    let sw = engine.sw.load_full();
+    // Only the switches something actually reads. `prefer_ipv4` / `prefer_ipv6`
+    // still exist in the struct so an old config keeps parsing, but no code
+    // consults them — publishing them here is how you get "I flipped it and
+    // nothing happened" reports from the panel or a third-party script.
+    json!({
+        "block_invalid": sw.block_invalid,
+        "leak_mode": sw.leak_mode,
+        "block_soa_ptr_https": sw.block_soa_ptr_https,
+        "block_aaaa": sw.block_aaaa,
+        "adguard": sw.adguard,
+        "cache": sw.cache,
+        "route_learning": sw.route_learning,
+    })
+    .to_string()
+    .into_bytes()
 }
 
 fn set_switch(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
