@@ -196,6 +196,13 @@
   }
   .pad { padding: 14px 18px; }
 
+  /* ---------- two-column pane (routing) ----------
+     宽屏下左窄右宽：左边只放饼图和热点域名（都是窄表），右边给规则集 / 名单 /
+     调试这些需要宽度的表。单列堆叠时右边会空掉半屏。 */
+  .cols { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .col-side, .col-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  @media (max-width: 1080px) { .cols { grid-template-columns: 1fr; } }
+
   /* ---------- stat grid ---------- */
   .statgrid {
     display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -594,6 +601,8 @@
   </div>
 
   <div class="pane" data-pane="routing">
+  <div class="cols">
+  <div class="col-side">
   <section class="panel">
     <h2>分流结果统计 <span class="r">本次运行 · 按命中的集合</span></h2>
     <div class="pie-wrap">
@@ -611,6 +620,9 @@
       <tr><th>域名</th><th style="width:52%"></th><th class="num">次数</th></tr>
     </thead><tbody></tbody></table></div>
   </section>
+  </div>
+
+  <div class="col-main">
 
   <section class="panel">
     <h2>规则集 <span class="r">在线订阅 · 启停或更新后立即重载</span></h2>
@@ -657,6 +669,8 @@
       <div class="legend" id="legend"></div>
     </div>
   </section>
+  </div>
+  </div>
   </div>
 
   <div class="pane" data-pane="diag">
@@ -790,6 +804,9 @@ var fmt = function (n) {
     : n >= 1e4 ? (n / 1e3).toFixed(1) + "k"
     : String(n);
 };
+/* 千分位、不缩写。规则集条目数是判断「这次更新到底拉到东西没有」的依据，
+   110.2k 看不出比上次少了 500 条。 */
+var full = function (n) { return Number(n || 0).toLocaleString("en-US"); };
 var num = function (n, d) { return Number(n || 0).toFixed(d === undefined ? 0 : d); };
 var p2 = function (n) { return String(n).padStart(2, "0"); };
 var esc = function (s) {
@@ -1233,7 +1250,7 @@ function renderSrs(sets) {
         (s.enabled ? "点击停用" : "点击启用") + '" aria-label="启用开关"><span class="track"></span></button></td>' +
       '<td class="mono" style="font-size:12.5px">' + esc(s.name) + "</td>" +
       '<td><span class="src">' + esc(s.type) + "</span></td>" +
-      '<td class="num">' + fmt(s.rule_count) + "</td>" +
+      '<td class="num">' + full(s.rule_count) + "</td>" +
       '<td class="dim" style="font-size:12.5px">' + fmtTime(s.last_updated) + "</td>" +
       '<td class="num"><button class="btn ghost" data-act="update">更新</button></td>' +
       '<td class="num"><button class="btn ghost" data-act="edit">编辑</button></td>' +
@@ -1318,7 +1335,7 @@ $("fSave").onclick = async function () {
   try {
     var d = await postJSON("/api/rules/set", payload);
     closeSrsForm();
-    toast((mode === "add" ? "已添加 " : "已保存 ") + d.name + " · " + fmt(d.rule_count) + " 条", "okm");
+    toast((mode === "add" ? "已添加 " : "已保存 ") + d.name + " · " + full(d.rule_count) + " 条", "okm");
     await pollRest();
   } catch (e) {
     $("fHint").className = "fhint err";
@@ -1346,7 +1363,7 @@ $("srs").addEventListener("click", async function (e) {
       var ok = await confirmDialog(
         "删除规则集",
         "将从 <span class=\"mono\">" + esc(s.file) + "</span> 移除条目：<br><span class=\"mono\">" +
-          esc(s.name) + "</span>（" + fmt(s.rule_count) + " 条）<br><br>" +
+          esc(s.name) + "</span>（" + full(s.rule_count) + " 条）<br><br>" +
           "本地文件 <span class=\"mono\">" + esc(filesToText(s.files)) + "</span> <b>不会被删除</b>，" +
           "以后还能重新添加回来。",
         "确认删除"
@@ -1357,7 +1374,7 @@ $("srs").addEventListener("click", async function (e) {
     } else {
       btn.textContent = "更新中…";
       var u = await postJSON("/api/rules/update", { file: s.file, name: s.name });
-      toast("已更新 " + s.name + " · " + fmt(u.rule_count) + " 条", "okm");
+      toast("已更新 " + s.name + " · " + full(u.rule_count) + " 条", "okm");
     }
     await pollRest();
   } catch (err) {
