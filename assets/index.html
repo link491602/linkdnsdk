@@ -152,6 +152,30 @@
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
   @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
 
+  /* ---------- tabs ---------- */
+  .tabs {
+    display: flex; gap: 3px; padding: 4px; width: fit-content;
+    background: var(--surface-2); border: 1px solid var(--line);
+    border-radius: 12px;
+  }
+  .tab {
+    appearance: none; border: 0; background: transparent; cursor: pointer;
+    font: inherit; font-size: 13.5px; color: var(--dim);
+    padding: 6px 20px; border-radius: 9px;
+    transition: background .14s, color .14s;
+  }
+  .tab:hover { color: var(--text-2); }
+  .tab.on {
+    background: var(--surface); color: var(--text);
+    font-weight: 600; box-shadow: var(--shadow);
+  }
+  .pane { display: none; gap: 16px; }
+  .pane.on { display: grid; }
+  @media (max-width: 760px) {
+    .tabs { width: 100%; }
+    .tab { flex: 1; padding: 6px 8px; }
+  }
+
   .panel {
     background: var(--surface);
     border: 1px solid var(--line);
@@ -313,16 +337,38 @@
   }
 
   /* ---------- rules ---------- */
-  .rule-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(216px, 1fr)); gap: 0 22px; }
-  .rule {
-    display: flex; align-items: baseline; gap: 8px;
-    padding: 5px 0; border-bottom: 1px solid var(--line);
-    font-size: 13.5px;
+  .rule-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(248px, 1fr));
+    gap: 8px 12px;
   }
-  .rule-grid .rule:last-child { border-bottom: none; }
-  .rule .n { flex: 1; color: var(--text-2); }
-  .rule .c { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--dim); font-size: 12px; }
-  .rule.learned .n { color: var(--accent); }
+  .rule {
+    border: 1px solid var(--line); border-radius: 10px;
+    padding: 8px 11px;
+    transition: border-color .14s, background .14s;
+  }
+  .rule.expandable { cursor: pointer; }
+  .rule.expandable:hover { border-color: var(--line-2); background: var(--surface-2); }
+  .rule.open { grid-column: 1 / -1; background: var(--surface-2); border-color: var(--line-2); }
+  .rule .h { display: flex; align-items: center; gap: 7px; }
+  .rule .n { font-size: 13.5px; color: var(--text-2); }
+  .rule .c {
+    margin-left: auto; font-family: var(--mono); font-size: 12.5px;
+    font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600;
+  }
+  .rule .m { margin-top: 2px; font-size: 11.5px; color: var(--dim); }
+  .rule .s {
+    display: none; margin-top: 9px; padding-top: 8px;
+    border-top: 1px dashed var(--line);
+    font-size: 12px; line-height: 1.75; color: var(--text-2);
+    max-height: 240px; overflow: auto; white-space: pre;
+  }
+  .rule.open .s { display: block; }
+  .src {
+    font-size: 10.5px; line-height: 1.6; padding: 0 5px; border-radius: 5px;
+    border: 1px solid var(--line); color: var(--dim); background: var(--surface-2);
+  }
+  .src.srs { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
+  .src.learned { color: var(--ok); border-color: var(--ok-soft); background: var(--ok-soft); }
   .legend {
     display: flex; flex-wrap: wrap; gap: 5px;
     margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
@@ -434,6 +480,13 @@
 </header>
 
 <main>
+  <nav class="tabs" role="tablist">
+    <button class="tab on" data-tab="overview" role="tab">概览</button>
+    <button class="tab" data-tab="routing" role="tab">分流</button>
+    <button class="tab" data-tab="diag" role="tab">诊断</button>
+  </nav>
+
+  <div class="pane on" data-pane="overview">
   <section class="panel">
     <div class="statgrid" id="cards"></div>
   </section>
@@ -442,7 +495,33 @@
     <h2>开关 <span class="r" id="swHint"></span></h2>
     <div class="switches" id="switches"></div>
   </section>
+  </div>
 
+  <div class="pane" data-pane="routing">
+  <div class="cols">
+    <section class="panel">
+      <h2>规则集 <span class="r">条目数 · 本地加载 + 自学习</span></h2>
+      <div class="pad"><div class="rule-grid" id="rules"></div></div>
+    </section>
+    <section class="panel">
+      <h2>分流调试 <span class="r">查看命中集合与走向</span></h2>
+      <div class="pad">
+        <input type="text" id="q" placeholder="例如 bag.itunes.apple.com" autocomplete="off" spellcheck="false">
+        <div id="matchOut" class="dim">输入域名后回车。</div>
+        <div class="legend" id="legend"></div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>热点域名 <span class="r">本次运行累计</span></h2>
+    <div class="scroll" style="max-height:262px"><table id="top"><thead>
+      <tr><th>域名</th><th style="width:52%"></th><th class="num">次数</th></tr>
+    </thead><tbody></tbody></table></div>
+  </section>
+  </div>
+
+  <div class="pane" data-pane="diag">
   <section class="panel">
     <h2>上游 <span class="r"><span id="upHint">本次运行统计</span></span></h2>
     <div class="scroll"><table id="ups"><thead>
@@ -467,34 +546,13 @@
     </div>
   </section>
 
-  <div class="cols">
-    <section class="panel">
-      <h2>规则集 <span class="r">条目数 · 本地加载 + 自学习</span></h2>
-      <div class="pad"><div class="rule-grid" id="rules"></div></div>
-    </section>
-    <section class="panel">
-      <h2>分流调试 <span class="r">查看命中集合与走向</span></h2>
-      <div class="pad">
-        <input type="text" id="q" placeholder="例如 bag.itunes.apple.com" autocomplete="off" spellcheck="false">
-        <div id="matchOut" class="dim">输入域名后回车。</div>
-        <div class="legend" id="legend"></div>
-      </div>
-    </section>
-  </div>
-
-  <section class="panel">
-    <h2>热点域名 <span class="r">本次运行累计</span></h2>
-    <div class="scroll" style="max-height:262px"><table id="top"><thead>
-      <tr><th>域名</th><th style="width:52%"></th><th class="num">次数</th></tr>
-    </thead><tbody></tbody></table></div>
-  </section>
-
   <section class="panel">
     <h2>最慢查询 <span class="r" id="slowHint">耗时 ≥ 20 ms · 由高到低</span></h2>
     <div class="scroll" style="max-height:330px"><table id="slow"><thead>
       <tr><th>时间</th><th>域名</th><th>类型</th><th>动作</th><th>上游</th><th class="num">耗时</th></tr>
     </thead><tbody></tbody></table></div>
   </section>
+  </div>
 </main>
 
 <button class="fab" id="refreshBtn" title="立即刷新（页面每 30 秒自动刷新一次）" aria-label="刷新">
@@ -815,13 +873,39 @@ $("upRestore").onclick = async function () {
 };
 
 /* ---------------- rules / top ---------------- */
-var LEARNED = { "记忆直连": 1, "记忆代理": 1, "记忆无V4": 1, "记忆无V6": 1, "特殊域名": 1 };
+/* Which rule cards are expanded, keyed by name. Kept outside the DOM so the
+   30 s poll (which rewrites innerHTML) does not collapse what you just opened. */
+var RULE_OPEN = {};
+
+function bytesFmt(n) {
+  if (!n) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+function ago(ts) {
+  if (!ts) return "";
+  var d = Math.floor(Date.now() / 1000) - ts;
+  if (d < 0) d = 0;
+  if (d < 60) return d + " 秒前";
+  if (d < 3600) return Math.floor(d / 60) + " 分钟前";
+  if (d < 86400) return Math.floor(d / 3600) + " 小时前";
+  return Math.floor(d / 86400) + " 天前";
+}
 
 function renderRules(d) {
   $("rules").innerHTML = d.rules.map(function (r) {
-    var cls = LEARNED[r.name] ? "rule learned" : "rule";
-    return '<div class="' + cls + '"><span class="n">' + esc(r.name) +
-      '</span><span class="c">' + fmt(r.count) + "</span></div>";
+    var hasSample = r.sample && r.sample.length;
+    var meta = [bytesFmt(r.bytes), ago(r.mtime)].filter(Boolean).join(" · ");
+    if (!meta) meta = r.source === "learned" ? "运行时自动累积" : "";
+    return '<div class="rule' + (hasSample ? " expandable" : "") +
+      (RULE_OPEN[r.name] ? " open" : "") + '" data-name="' + esc(r.name) + '">' +
+      '<div class="h"><span class="n">' + esc(r.name) + "</span>" +
+      '<span class="src ' + esc(r.source || "") + '">' + esc(r.source_label || "") + "</span>" +
+      '<span class="c">' + fmt(r.count) + "</span></div>" +
+      (meta ? '<div class="m">' + esc(meta) + "</div>" : "") +
+      (hasSample ? '<div class="s mono">' + r.sample.map(esc).join("\n") + "</div>" : "") +
+      "</div>";
   }).join("");
   if (d.mark_tags) {
     $("legend").innerHTML = d.mark_tags.map(function (m) {
@@ -829,6 +913,19 @@ function renderRules(d) {
     }).join("");
   }
 }
+
+$("rules").addEventListener("click", function (e) {
+  var el = e.target.closest(".rule");
+  if (!el || !el.classList.contains("expandable")) return;
+  var name = el.dataset.name;
+  if (RULE_OPEN[name]) {
+    delete RULE_OPEN[name];
+    el.classList.remove("open");
+  } else {
+    RULE_OPEN[name] = 1;
+    el.classList.add("open");
+  }
+});
 
 function renderTop(rows) {
   var max = rows.length ? rows[0].count : 1;
@@ -1060,6 +1157,34 @@ async function pollRest() {
   try { renderTop(await getJSON("/api/top?limit=25")); } catch (e) {}
 }
 
+/* ---------------- tabs ---------------- */
+/* All three panes keep polling while hidden — switching is pure display, so
+   coming back never shows stale-then-jump numbers. The choice is remembered
+   so a refresh does not throw you back to 概览. */
+function setTab(name) {
+  Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
+    var on = t.dataset.tab === name;
+    t.classList.toggle("on", on);
+    t.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".pane"), function (p) {
+    p.classList.toggle("on", p.dataset.pane === name);
+  });
+  try { localStorage.setItem("dnsdk.tab", name); } catch (e) {}
+}
+Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
+  t.onclick = function () { setTab(t.dataset.tab); };
+});
+(function initTab() {
+  // `?tab=routing` wins over the remembered one so a link can point at a pane.
+  var m = /[?&]tab=(overview|routing|diag)/.exec(location.search);
+  var name = m ? m[1] : null;
+  if (!name) {
+    try { name = localStorage.getItem("dnsdk.tab"); } catch (e) {}
+  }
+  if (name && document.querySelector('.pane[data-pane="' + name + '"]')) setTab(name);
+})();
+
 $("q").addEventListener("keydown", function (e) { if (e.key === "Enter") doMatch(); });
 
 /* Deep links: /?q=<domain> (used by the 调试 button on the log page). */
@@ -1068,6 +1193,7 @@ $("q").addEventListener("keydown", function (e) { if (e.key === "Enter") doMatch
   if (!m) return;
   var v = decodeURIComponent(m[1].replace(/\+/g, " "));
   if (!v) return;
+  setTab("routing");   // the match result lives on that pane
   $("q").value = v;
   doMatch();
 })();
