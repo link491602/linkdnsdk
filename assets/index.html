@@ -210,13 +210,13 @@
   .pad { padding: 14px 18px; }
 
   /* ---------- routing pane: 2×2 网格 + 通栏调试 ----------
-     谁内容多谁占得宽：左栏只放窄表（饼图 / 热点域名），右栏放 9 列的规则集和
-     名单编辑器。行高按该行最高的那块算，矮的那块拉伸填满（panel 改成 flex 列，
+     两栏等宽（用户明确要求）：统计 | 规则集、热点域名 | 名单管理。
+     行高按该行最高的那块算，矮的那块拉伸填满（panel 改成 flex 列，
      里面的 .scroll 吃掉剩余高度），所以不会出现「一块面板底下空半屏」的洞。
      窄屏退回单列，DOM 顺序仍是 统计 / 规则集 / 热点域名 / 名单 / 调试。 */
   .cols {
     display: grid;
-    grid-template-columns: clamp(310px, 20vw, 390px) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 16px; align-items: stretch;
   }
   .cols > .panel { display: flex; flex-direction: column; min-width: 0; }
@@ -227,16 +227,23 @@
   /* 热点域名跟着右栏名单编辑器的高度长，最多 420（再多就滚动）。 */
   .g-top > .scroll { max-height: 420px; }
   .g-lists > .list-edit { flex: 1 1 auto; }
-  /* 「本地文件」列只在宽屏出现：窗口铺满后名称列会空出一大片，用它把空间填上，
-     顺便让人一眼看到规则集到底存在哪。窄屏直接隐藏，否则 9 列挤不下。 */
+  /* 等宽后这块有 900 宽，进度条按百分比会拉成长条。反过来处理：域名列按内容
+     收缩、次数列钉死，富余宽度全给进度条列——条子从域名右边起步、一直画到
+     次数左边，像一张条形图，而不是飘在中间的一小截。 */
+  #top th:nth-child(1), #top td:nth-child(1) { width: 1px; white-space: nowrap; }
+  #top th:nth-child(3), #top td:nth-child(3) { width: 64px; }
+  /* 「本地文件」列：窗口铺满时用它填掉名称列右侧的空白，顺便让人看到规则集
+     存在哪。但等宽两栏后每块只有 ~890，9 列挤不下——所以用容器查询按**面板**
+     自己的宽度决定显不显示，而不是按窗口宽度。 */
   .c-path { display: none; }
-  @media (min-width: 1500px) { .c-path { display: table-cell; } }
-  @media (max-width: 1080px) {
+  .g-srs { container-type: inline-size; }
+  @container (min-width: 1000px) { .c-path { display: table-cell; } }
+  /* 两栏各要 ~710 才放得下 8 列规则集（固定列合计 516 + 名称），再窄就退回
+     单列，宁可页面长一点也不把「删除」挤出面板。 */
+  @media (max-width: 1560px) {
     .cols { grid-template-columns: 1fr; }
     .g-debug { grid-column: auto; }
     .g-top > .scroll { max-height: 340px; }
-    /* 单列时整行 800+ 宽，26% 的进度条列会拉成两百多像素的长条；钉死宽度。 */
-    #top th:nth-child(2) { width: 160px; }
   }
 
   /* ---------- stat grid ---------- */
@@ -465,10 +472,6 @@
   #matchOut .row .k { color: var(--dim); width: 84px; flex: 0 0 auto; font-size: 13px; }
 
   .bar { height: 5px; border-radius: 3px; background: var(--accent); opacity: .5; min-width: 2px; }
-  /* 左栏只有 300px，超长域名（signal-er-pa.clients6.google.com）把表格的
-     min-content 顶到 366px，横向溢出后「次数」列被挤出可视区、只剩域名。
-     允许任意处断行，表格才会老实缩回 100%。 */
-  #top td { overflow-wrap: anywhere; }
   .hostlink { color: var(--text-2); text-decoration: none; border-bottom: 1px solid transparent; }
   .hostlink:hover { color: var(--accent); border-bottom-color: var(--accent); }
 
@@ -660,7 +663,13 @@
 
   <div class="pane on" data-pane="overview">
   <section class="panel">
+    <h2>运行统计 <span class="r">本次运行累计</span></h2>
     <div class="statgrid" id="cards"></div>
+  </section>
+
+  <section class="panel">
+    <h2>分流去向 <span class="r">点击任一数字查看明细</span></h2>
+    <div class="statgrid" id="cards2"></div>
   </section>
 
   <section class="panel">
@@ -687,7 +696,7 @@
     <div class="scroll" style="max-height:430px"><table id="srs"><thead>
       <tr>
         <th style="width:50px">启用</th>
-        <th style="width:220px">名称</th>
+        <th>名称</th>
         <th class="c-path">本地文件</th>
         <th style="width:96px">类型</th>
         <th class="num tip" style="width:84px" title="srs 里的叶子规则条数。geoip 类存的是合并后的 IP 区间，所以这里数的是「段数」（IPv4 + IPv6），不是 IP 个数——geoip_cn 约 3.7 千段，实际覆盖 2.8 亿个 IPv4 地址。">条目数</th>
@@ -709,7 +718,7 @@
   <section class="panel g-top">
     <h2>热点域名 <span class="r">本次运行累计</span></h2>
     <div class="scroll"><table id="top"><thead>
-      <tr><th>域名</th><th style="width:26%"></th><th class="num">次数</th></tr>
+      <tr><th>域名</th><th></th><th class="num">次数</th></tr>
     </thead><tbody></tbody></table></div>
   </section>
 
@@ -953,6 +962,19 @@ function toast(text, cls) {
 /* ---------------- stats ---------------- */
 var lastVals = {};
 
+/* 两块分开渲染：纯数字（不可点）一块，可下钻的一块。两块各自是独立面板，
+   不再混在同一张网格里靠一枚小箭头区分。 */
+function statCard(it) {
+  var changed = lastVals[it[0]] !== undefined && lastVals[it[0]] !== it[1];
+  lastVals[it[0]] = it[1];
+  var drill = it[3];
+  return '<div class="stat' + (drill ? " link" : "") + '"' +
+    (drill ? ' data-kind="' + drill + '" role="button" tabindex="0" title="查看明细"' : "") +
+    '><div class="k">' + it[0] + '</div><div class="v' +
+    (changed ? " chg" : "") + '">' + it[1] +
+    (it[2] ? "<small>" + it[2] + "</small>" : "") + "</div></div>";
+}
+
 function renderCards(s) {
   var hit = s.total ? (s.cache_hit / s.total * 100) : 0;
   var items = [
@@ -960,23 +982,17 @@ function renderCards(s) {
     ["QPS", num(s.qps, 2), ""],
     ["缓存命中", num(hit, 1), "%"],
     ["平均耗时", num(s.avg_ms, 2), "ms"],
+    ["上游失败", fmt(s.errors), ""],
     ["代理", fmt(s.proxy), "", "proxy"],
     ["直连", fmt(s.realip), "", "direct"],
     ["屏蔽", fmt(s.blocked), "", "block"],
     ["无应答", fmt(s.noanswer), "", "noanswer"],
-    ["上游失败", fmt(s.errors), ""],
     ["缓存条目", fmt(s.cache_size), "", "cache"]
   ];
-  $("cards").innerHTML = items.map(function (it) {
-    var changed = lastVals[it[0]] !== undefined && lastVals[it[0]] !== it[1];
-    lastVals[it[0]] = it[1];
-    var drill = it[3];
-    return '<div class="stat' + (drill ? " link" : "") + '"' +
-      (drill ? ' data-kind="' + drill + '" role="button" tabindex="0" title="查看明细"' : "") +
-      '><div class="k">' + it[0] + '</div><div class="v' +
-      (changed ? " chg" : "") + '">' + it[1] +
-      (it[2] ? "<small>" + it[2] + "</small>" : "") + "</div></div>";
-  }).join("");
+  var plain = items.filter(function (it) { return !it[3]; });
+  var drill = items.filter(function (it) { return it[3]; });
+  $("cards").innerHTML = plain.map(statCard).join("");
+  $("cards2").innerHTML = drill.map(statCard).join("");
 
   var up = s.uptime_secs || 0;
   var d = Math.floor(up / 86400);
@@ -1543,7 +1559,7 @@ function renderTop(rows) {
   $("top").querySelector("tbody").innerHTML = rows.map(function (r) {
     return '<tr><td class="mono" style="font-size:12.5px">' +
         '<a class="hostlink" href="/logs?q=' + encodeURIComponent(r.name) + '" title="在查询日志里搜索该域名">' +
-        esc(r.name).replace(/\./g, ".<wbr>") + "</a></td>" +
+        esc(r.name) + "</a></td>" +
       '<td><div class="bar" style="width:' + Math.max(1, r.count / max * 100) + '%"></div></td>' +
       '<td class="num">' + r.count + "</td></tr>";
   }).join("");
@@ -1711,16 +1727,18 @@ async function openCacheList() {
   setListSub("共 " + fmt(d.total) + " 条 · 显示最近写入的 " + d.rows.length + " 条");
 }
 
-$("cards").addEventListener("click", function (e) {
-  var el = e.target.closest(".stat.link");
-  if (el) openKind(el.getAttribute("data-kind"));
-});
-$("cards").addEventListener("keydown", function (e) {
-  if (e.key !== "Enter" && e.key !== " ") return;
-  var el = e.target.closest(".stat.link");
-  if (!el) return;
-  e.preventDefault();
-  openKind(el.getAttribute("data-kind"));
+["cards", "cards2"].forEach(function (id) {
+  $(id).addEventListener("click", function (e) {
+    var el = e.target.closest(".stat.link");
+    if (el) openKind(el.getAttribute("data-kind"));
+  });
+  $(id).addEventListener("keydown", function (e) {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    var el = e.target.closest(".stat.link");
+    if (!el) return;
+    e.preventDefault();
+    openKind(el.getAttribute("data-kind"));
+  });
 });
 $("lClose").onclick = closeList;
 $("lBack").onclick = function (e) { if (e.target === $("lBack")) closeList(); };
