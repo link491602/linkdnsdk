@@ -42,6 +42,11 @@ struct Inner {
 
 pub struct Cache {
     inner: Mutex<Inner>,
+    /// Serialises `dump` and nothing else. Two dumps would race on the same
+    /// `path.with_extension("tmp")` and the loser could rename a half-written
+    /// file into place, destroying the previous good dump. Queries never touch
+    /// this lock, so it cannot stall DNS.
+    dump_lock: Mutex<()>,
     size: usize,
     lazy_ttl: u64,
     pub hits: AtomicU64,
@@ -82,6 +87,7 @@ impl Cache {
     pub fn new(size: usize, lazy_ttl: u64) -> Self {
         Self {
             inner: Mutex::new(Inner { map: HashMap::new(), seq: 0 }),
+            dump_lock: Mutex::new(()),
             size,
             lazy_ttl,
             hits: AtomicU64::new(0),
@@ -226,6 +232,10 @@ impl Cache {
     }
 
     pub fn dump(&self, path: &Path) -> Result<usize, String> {
+        // The temp file name is fixed (`path.with_extension("tmp")`), so a
+        // scheduled dump, an `/api/cache/save` and the shutdown dump could
+        // otherwise interleave their writes and publish a corrupt file.
+        let _serial = self.dump_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Everything the writer needs, taken in one short lock hold. The write
         // itself can be tens of thousands of records; keeping the lock across it
         // froze every `get()` in the process (all four listeners) for the whole
@@ -374,14 +384,28 @@ fn write_snapshot(path: &Path, entries: &[(Key, Vec<u8>, u64, Box<str>)]) -> Res
 }
 
 fn evict(inner: &mut Inner, target: usize) {
+    let len = inner.map.len();
+    let over = len.saturating_sub(target);
+    if over == 0 {
+        return;
+    }
+    // Trim more than strictly needed so the next eviction is far away — the
+    // same amortisation the old code did with `over + target / 10 + 1`.
+    let drop_n = (over + target / 10 + 1).min(len);
+    // Partial selection, not a full sort. We only need the `drop_n` coldest
+    // keys, and this runs while the global cache lock is held: at 100k entries
+    // `sort_unstable` was O(N log N) (~1.7M comparisons) on every eviction,
+    // stalling all four listeners. `select_nth_unstable_by_key` is O(N).
     let mut keys: Vec<(u64, Key)> = inner
         .map
         .iter()
         .map(|(k, e)| (e.last_used, k.clone()))
         .collect();
-    keys.sort_unstable_by_key(|(s, _)| *s);
-    let drop_n = (keys.len() - target) + target / 10 + 1;
-    for (_, k) in keys.into_iter().take(drop_n) {
+    if drop_n < keys.len() {
+        keys.select_nth_unstable_by_key(drop_n, |(s, _)| *s);
+        keys.truncate(drop_n);
+    }
+    for (_, k) in keys {
         inner.map.remove(&k);
     }
 }
@@ -527,6 +551,57 @@ mod tests {
         c.insert(key("new.example"), vec![1], 600, false, "udp://1.1.1.1:53");
         assert!(c.get(&key("hot.example")).is_some(), "touched entry was evicted");
         assert!(c.get(&key("cold0.example")).is_none(), "untouched entry survived");
+    }
+
+    /// Under real pressure (many evictions, not just one) the partial selection
+    /// must still keep the hot entry and every freshly inserted one.
+    #[test]
+    fn eviction_under_pressure_keeps_the_hot_and_the_new() {
+        let c = Cache::new(100, 259_200);
+        c.insert(key("hot.example"), vec![1], 600, false, "udp://1.1.1.1:53");
+        for i in 0..99 {
+            c.insert(key(&format!("cold{i}.example")), vec![1], 600, false, "udp://1.1.1.1:53");
+        }
+        assert_eq!(c.len(), 100);
+        assert!(c.get(&key("hot.example")).is_some());
+
+        for i in 0..50 {
+            c.insert(key(&format!("new{i}.example")), vec![1], 600, false, "udp://1.1.1.1:53");
+        }
+        assert!(c.len() <= 100, "cache grew past its limit: {}", c.len());
+        assert!(c.get(&key("hot.example")).is_some(), "touched entry was evicted");
+        for i in 0..50 {
+            assert!(
+                c.get(&key(&format!("new{i}.example"))).is_some(),
+                "new{i} was evicted right after being inserted"
+            );
+        }
+    }
+
+    /// `dump` writes a fixed `*.tmp` name, so concurrent callers must be
+    /// serialised instead of trampling each other's half-written file.
+    #[test]
+    fn concurrent_dumps_do_not_corrupt_the_file() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-dumplock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.dump");
+        let c = std::sync::Arc::new(Cache::new(1000, 259_200));
+        for i in 0..200 {
+            c.insert(key(&format!("n{i}.example")), vec![1, 2, 3], 600, false, "udp://1.1.1.1:53");
+        }
+        let mut hs = Vec::new();
+        for _ in 0..4 {
+            let c = c.clone();
+            let p = path.clone();
+            hs.push(std::thread::spawn(move || c.dump(&p)));
+        }
+        for h in hs {
+            assert!(h.join().unwrap().is_ok(), "a concurrent dump failed");
+        }
+        // Whatever survived the race must be a complete, loadable file.
+        let c2 = Cache::new(1000, 259_200);
+        assert_eq!(c2.load(&path).unwrap(), 200);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A failed write must not replace the previous dump: losing the cache is
