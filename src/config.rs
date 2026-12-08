@@ -341,3 +341,21 @@ pub fn load(path: &Path) -> Result<Config, String> {
         .map_err(|e| format!("read config {}: {e}", path.display()))?;
     toml::from_str(&text).map_err(|e| format!("parse config {}: {e}", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The config shipped in the repo is what `install.sh` copies to
+    /// /Applications/dnsdk/config, so a typo there breaks every fresh install.
+    #[test]
+    fn shipped_config_parses_and_opens_the_documented_ports() {
+        let cfg: Config = toml::from_str(include_str!("../config/config.toml")).unwrap();
+        assert_eq!(cfg.server.listen, vec!["127.0.0.1:53", "[::1]:53"]);
+        assert_eq!(cfg.server.foreign_listen, vec!["127.0.0.1:3333"]);
+        assert_eq!(cfg.server.foreign_ecs_listen, vec!["127.0.0.1:4444"]);
+        // The debug group must not point at a socks port that does not exist.
+        let ecs = cfg.upstream.foreign_ecs.as_ref().expect("foreign_ecs group");
+        assert_eq!(ecs.socks5, "127.0.0.1:7887");
+    }
+}
