@@ -199,7 +199,7 @@
   /* ---------- two-column pane (routing) ----------
      宽屏下左窄右宽：左边只放饼图和热点域名（都是窄表），右边给规则集 / 名单 /
      调试这些需要宽度的表。单列堆叠时右边会空掉半屏。 */
-  .cols { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 16px; align-items: start; }
+  .cols { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 16px; align-items: start; }
   .col-side, .col-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
   @media (max-width: 1080px) { .cols { grid-template-columns: 1fr; } }
 
@@ -617,8 +617,17 @@
   <section class="panel">
     <h2>热点域名 <span class="r">本次运行累计</span></h2>
     <div class="scroll" style="max-height:262px"><table id="top"><thead>
-      <tr><th>域名</th><th style="width:52%"></th><th class="num">次数</th></tr>
+      <tr><th>域名</th><th style="width:34%"></th><th class="num">次数</th></tr>
     </thead><tbody></tbody></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>分流调试 <span class="r">查看命中集合与走向</span></h2>
+    <div class="pad">
+      <input type="text" id="q" placeholder="例如 bag.itunes.apple.com" autocomplete="off" spellcheck="false">
+      <div id="matchOut" class="dim">输入域名后回车。</div>
+      <div class="legend" id="legend"></div>
+    </div>
   </section>
   </div>
 
@@ -628,14 +637,14 @@
     <h2>规则集 <span class="r">在线订阅 · 启停或更新后立即重载</span></h2>
     <div class="scroll" style="max-height:430px"><table id="srs"><thead>
       <tr>
-        <th style="width:54px">启用</th>
+        <th style="width:50px">启用</th>
         <th>名称</th>
-        <th style="width:110px">类型</th>
-        <th class="num" style="width:88px">条目数</th>
-        <th style="width:150px">上次更新</th>
-        <th class="num" style="width:66px"></th>
-        <th class="num" style="width:66px"></th>
-        <th class="num" style="width:66px"></th>
+        <th style="width:96px">类型</th>
+        <th class="num" style="width:84px">条目数</th>
+        <th style="width:118px">上次更新</th>
+        <th class="num" style="width:56px"></th>
+        <th class="num" style="width:56px"></th>
+        <th class="num" style="width:56px"></th>
       </tr>
     </thead><tbody></tbody></table></div>
     <div class="pad" style="padding-top:2px; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
@@ -658,15 +667,6 @@
           <button class="btn primary" id="listSave">保存</button>
         </div>
       </div>
-    </div>
-  </section>
-
-  <section class="panel">
-    <h2>分流调试 <span class="r">查看命中集合与走向</span></h2>
-    <div class="pad">
-      <input type="text" id="q" placeholder="例如 bag.itunes.apple.com" autocomplete="off" spellcheck="false">
-      <div id="matchOut" class="dim">输入域名后回车。</div>
-      <div class="legend" id="legend"></div>
     </div>
   </section>
   </div>
@@ -1251,7 +1251,7 @@ function renderSrs(sets) {
       '<td class="mono" style="font-size:12.5px">' + esc(s.name) + "</td>" +
       '<td><span class="src">' + esc(s.type) + "</span></td>" +
       '<td class="num">' + full(s.rule_count) + "</td>" +
-      '<td class="dim" style="font-size:12.5px">' + fmtTime(s.last_updated) + "</td>" +
+      '<td class="dim" style="font-size:12.5px;white-space:nowrap">' + fmtTime(s.last_updated) + "</td>" +
       '<td class="num"><button class="btn ghost" data-act="update">更新</button></td>' +
       '<td class="num"><button class="btn ghost" data-act="edit">编辑</button></td>' +
       '<td class="num">' +
