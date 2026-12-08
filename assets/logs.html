@@ -236,15 +236,32 @@
     width: 200px; max-width: 200px; overflow-wrap: anywhere;
   }
   td.act { text-align: right; white-space: nowrap; }
+
+  /* 复制域名：窄列 + 图标按钮。点一下换成对勾 1.2 秒，不用 toast 也知道成了。 */
+  th.cpy-h { width: 52px; text-align: center; }
+  td.cpy { width: 52px; padding: 3px 8px; text-align: center; }
+  .cpybtn {
+    display: inline-grid; place-items: center;
+    width: 26px; height: 26px; padding: 0;
+    border: 1px solid transparent; border-radius: 7px;
+    background: transparent; color: var(--dim); cursor: pointer;
+    vertical-align: middle;
+    transition: background .13s, color .13s, border-color .13s;
+  }
+  .cpybtn:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-soft); }
+  .cpybtn.done { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-soft); }
+  .cpybtn.fail { background: var(--bad-soft); color: var(--bad); border-color: var(--bad-soft); }
+  .cpybtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .empty { text-align: center; color: var(--dim); padding: 34px 22px; font-size: 13.5px; }
 
   /* Narrow screens: drop 类型 / 命中集合 / 上游 rather than forcing a horizontal
      scroll. 应答 stays — knowing the address the client got is the whole point of
-     the column, and it is more useful than the rule-set pills on a phone. */
+     the column, and it is more useful than the rule-set pills on a phone.
+     注意列号：插入「复制」后整体右移一位（应答 4、类型 5、动作 6、命中集合 7、上游 8）。 */
   @media (max-width: 760px) {
-    #logs th:nth-child(4), #logs td:nth-child(4),
-    #logs th:nth-child(6), #logs td:nth-child(6),
-    #logs th:nth-child(7), #logs td:nth-child(7) { display: none; }
+    #logs th:nth-child(5), #logs td:nth-child(5),
+    #logs th:nth-child(7), #logs td:nth-child(7),
+    #logs th:nth-child(8), #logs td:nth-child(8) { display: none; }
     td.ans { width: 150px; max-width: 150px; font-size: 11.5px; }
     td.host { min-width: 0; }
     td.up { white-space: normal !important; word-break: break-all; }
@@ -335,7 +352,7 @@
     <div class="scroll-x">
       <table id="logs">
         <thead><tr>
-          <th>时间</th><th>域名</th><th>应答</th><th>类型</th><th>动作</th>
+          <th>时间</th><th>域名</th><th class="num cpy-h">复制</th><th>应答</th><th>类型</th><th>动作</th>
           <th>命中集合</th><th>上游</th><th class="num">耗时</th><th></th>
         </tr></thead>
         <tbody></tbody>
@@ -421,9 +438,54 @@ function renderChips() {
   });
 }
 
+/* ---------------- copy domain ---------------- */
+var ICON_COPY = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>';
+var ICON_OK = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>';
+
+/* 面板多数是 http://192.168.x.x:9099 打开的，不是安全上下文，
+   navigator.clipboard 在这些地址上是 undefined —— 必须留 execCommand 退路，
+   否则按钮点了没反应。 */
+function copyText(s) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(s);
+  }
+  return new Promise(function (resolve, reject) {
+    var ta = document.createElement("textarea");
+    ta.value = s;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:-1000px;left:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, s.length);
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    ok ? resolve() : reject(new Error("copy failed"));
+  });
+}
+
+function bindCopy() {
+  Array.prototype.forEach.call($("logs").querySelectorAll(".cpybtn"), function (b) {
+    b.onclick = function () {
+      copyText(b.dataset.n).then(function () {
+        b.classList.add("done");
+        b.innerHTML = ICON_OK;
+        clearTimeout(b._t);
+        b._t = setTimeout(function () {
+          b.classList.remove("done");
+          b.innerHTML = ICON_COPY;
+        }, 1200);
+      }, function () {
+        b.classList.add("fail");
+        clearTimeout(b._t);
+        b._t = setTimeout(function () { b.classList.remove("fail"); }, 1200);
+      });
+    };
+  });
+}
+
 /* Wrap every occurrence of the needle so the match is obvious at a glance. */
-function highlight(text, needle) {
-  if (!needle) return esc(text);
+function highlight(text, needle) {  if (!needle) return esc(text);
   var low = text.toLowerCase();
   var n = needle.toLowerCase();
   var out = "";
@@ -444,7 +506,7 @@ function render() {
 
   var tb = $("logs").querySelector("tbody");
   if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="8" class="empty">' +
+    tb.innerHTML = '<tr><td colspan="10" class="empty">' +
       (needle || chip ? "没有匹配的记录，换个关键词或点「全部」。" : "暂无记录。") + "</td></tr>";
   } else {
     tb.innerHTML = rows.map(function (r) {
@@ -456,6 +518,8 @@ function render() {
       return "<tr>" +
         '<td class="t">' + hh + "</td>" +
         '<td class="host">' + highlight(r.name, needle) + "</td>" +
+        '<td class="cpy"><button class="cpybtn" type="button" data-n="' + esc(r.name) +
+          '" title="复制域名" aria-label="复制域名">' + ICON_COPY + "</button></td>" +
         '<td class="ans">' + (r.answers ? esc(r.answers) : '<span class="dim">—</span>') + "</td>" +
         '<td class="dim">' + esc(r.qtype) + "</td>" +
         '<td><span class="tag ' + actionClass(r.action) + '">' + esc(r.action) + "</span></td>" +
@@ -467,6 +531,7 @@ function render() {
     }).join("");
   }
   bindDebug();
+  bindCopy();
 
   var shown = rows.length;
   $("hint").innerHTML = needle || chip
