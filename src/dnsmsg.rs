@@ -148,6 +148,46 @@ pub fn min_ttl(msg: &Message) -> u32 {
     msg.answers().iter().map(|r| r.ttl()).min().unwrap_or(0)
 }
 
+/// Fallback lifetime for a negative answer that carries no SOA to copy from.
+const NEG_DEFAULT_TTL: u32 = 30;
+/// Ceiling for a negative answer. RFC 2308 lets the SOA MINIMUM speak, but a
+/// zone that advertises an hour of negative caching would keep a transient
+/// "no such name" alive long after the operator fixed the record.
+const NEG_MAX_TTL: u32 = 300;
+
+/// TTL to store in the cache, including negative answers.
+///
+/// `min_ttl` is 0 when the answer section is empty (NXDOMAIN / NODATA). Feeding
+/// that straight into `Cache::insert` — which floors at 1 s — used to put every
+/// negative answer one second from expiry, i.e. permanently inside the 3-day
+/// stale-while-revalidate window. Copy the SOA MINIMUM instead, which is what
+/// RFC 2308 tells a resolver to do.
+pub fn cache_ttl(msg: &Message) -> u32 {
+    let t = min_ttl(msg);
+    if t > 0 {
+        return t;
+    }
+    let soa = msg.name_servers().iter().find_map(|r| match r.data() {
+        Some(RData::SOA(s)) => Some(s.minimum()),
+        _ => None,
+    });
+    soa.unwrap_or(NEG_DEFAULT_TTL).clamp(5, NEG_MAX_TTL)
+}
+
+/// Does this response carry an answer the resolver may trust and remember?
+///
+/// `SERVFAIL` / `REFUSED` / `FORMERR` / `NOTIMP` are syntactically valid DNS
+/// messages that mean "the server could not do this". Treating them as success
+/// is how a 5 ms `SERVFAIL` from one racer wins a concurrent race, gets cached,
+/// and — worse — gets written into the 7-day `nov4`/`nov6` learned lists as
+/// "this name has no address".
+pub fn usable(msg: &Message) -> bool {
+    matches!(
+        msg.response_code(),
+        ResponseCode::NoError | ResponseCode::NXDomain
+    )
+}
+
 pub fn add_ecs(msg: &mut Message, ip: IpAddr) {
     let (addr, prefix) = match ip {
         IpAddr::V4(_) => (ip, 24u8),

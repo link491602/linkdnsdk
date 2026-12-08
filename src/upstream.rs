@@ -19,6 +19,7 @@ pub enum Target {
     Doh {
         url: String,
         host: String,
+        port: u16,
         dial: Option<IpAddr>,
     },
 }
@@ -75,14 +76,22 @@ pub fn parse_target(spec: &str) -> Result<Target, String> {
             None => (url_part, "/dns-query"),
         };
         let (host, port) = split_host_port(hostport, if scheme_https { 443 } else { 80 })?;
+        // `split_host_port` strips the brackets off an IPv6 literal, but a URL
+        // needs them back: without them the colons read as a port separator and
+        // the request goes to a host called `2606`.
+        let url_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
         let url = format!(
             "{}://{}:{}{}",
             if scheme_https { "https" } else { "http" },
-            host,
+            url_host,
             port,
             path
         );
-        return Ok(Target::Doh { url, host, dial });
+        return Ok(Target::Doh { url, host, port, dial });
     }
     if let Some(rest) = spec.strip_prefix("udp://") {
         let (h, p) = split_host_port(rest, 53)?;
@@ -117,6 +126,15 @@ pub struct Upstream {
     pub total_ms: AtomicU64,
 }
 
+/// One member's answer, tagged with whether it is worth believing.
+pub struct Reply {
+    pub msg: Message,
+    /// `false` when the peer answered with `SERVFAIL` / `REFUSED` / `FORMERR` /
+    /// `NOTIMP`. Such a response must not win a race, must not be cached, and
+    /// must not be turned into a learned `nov4` / `nov6` entry.
+    pub usable: bool,
+}
+
 impl Upstream {
     fn new(target: Target, socks5: Option<String>, ecs: Option<IpAddr>, timeout: Duration) -> Self {
         let client = build_client(&target, socks5.as_deref(), timeout);
@@ -142,7 +160,7 @@ impl Upstream {
         }
     }
 
-    pub async fn query(&self, req: &Message) -> Result<Message, String> {
+    pub async fn query(&self, req: &Message) -> Result<Reply, String> {
         self.tries.fetch_add(1, Ordering::Relaxed);
         let started = std::time::Instant::now();
         let mut m = req.clone();
@@ -196,18 +214,27 @@ impl Upstream {
             } {
                 if let Ok(v) = tcp_exchange(addr, &wire, self.timeout).await {
                     if let Ok(m2) = dnsmsg::parse(&v) {
-                        resp = m2;
+                        if !m2.truncated() {
+                            resp = m2;
+                        }
                     }
                 }
             }
         }
         resp.set_id(req.id());
-        self.ok.fetch_add(1, Ordering::Relaxed);
+        let usable = dnsmsg::usable(&resp);
+        // An error response counts as a failure for the stats too — it is not
+        // "ok" just because the packet parsed.
+        if usable {
+            self.ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.fail.fetch_add(1, Ordering::Relaxed);
+        }
         self.total_ms.fetch_add(
             started.elapsed().as_micros() as u64,
             Ordering::Relaxed,
         );
-        Ok(resp)
+        Ok(Reply { msg: resp, usable })
     }
 
     async fn doh_exchange(&self, url: &str, wire: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -237,9 +264,9 @@ fn build_client(target: &Target, socks5: Option<&str>, timeout: Duration) -> req
         .pool_max_idle_per_host(4)
         .tcp_nodelay(true)
         .use_rustls_tls();
-    if let Target::Doh { host, dial, .. } = target {
+    if let Target::Doh { host, port, dial, .. } = target {
         if let Some(ip) = dial {
-            b = b.resolve(host, SocketAddr::new(*ip, 443));
+            b = b.resolve(host, SocketAddr::new(*ip, *port));
         }
     }
     if let Some(s5) = socks5 {
@@ -394,25 +421,35 @@ impl Group {
     }
 
     pub async fn query(&self, req: &Message) -> Result<(Message, String), String> {
+        // A member that answered `SERVFAIL` is kept here so the caller still gets
+        // *something* when nobody has a real answer, but it never ends the race
+        // early: one 5 ms `SERVFAIL` must not cancel two healthy siblings.
+        let mut fallback: Option<(Message, String)> = None;
+
         if self.concurrent <= 1 {
             let mut last = String::from("no upstream tried");
             for m in &self.members {
                 match m.query(req).await {
-                    Ok(v) => {
+                    Ok(r) if r.usable => {
                         m.adopted.fetch_add(1, Ordering::Relaxed);
-                        return Ok((v, m.target.label()));
+                        return Ok((r.msg, m.target.label()));
                     }
+                    Ok(r) => fallback = Some((r.msg, m.target.label())),
                     Err(e) => last = format!("{}: {e}", m.target.label()),
                 }
             }
-            return Err(last);
+            return match fallback {
+                Some((msg, label)) => Ok((msg, label)),
+                None => Err(last),
+            };
         }
 
         // Race the first `concurrent` members. The loser's task is aborted, so it
         // never reaches the `ok`/`fail` counters — `tries` is what tells the two
         // apart in the UI ("attempted but always beaten" vs "never used").
-        let mut set: JoinSet<(Result<Message, String>, Arc<Upstream>)> = JoinSet::new();
-        for m in self.members.iter().take(self.concurrent) {
+        let raced: Vec<Arc<Upstream>> = self.members.iter().take(self.concurrent).cloned().collect();
+        let mut set: JoinSet<(Result<Reply, String>, Arc<Upstream>)> = JoinSet::new();
+        for m in &raced {
             let m = m.clone();
             let req = req.clone();
             set.spawn(async move {
@@ -423,17 +460,40 @@ impl Group {
         let mut last = String::from("no upstream tried");
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((Ok(msg), u)) => {
+                Ok((Ok(r), u)) if r.usable => {
                     u.adopted.fetch_add(1, Ordering::Relaxed);
                     let label = u.target.label();
                     set.abort_all();
-                    return Ok((msg, label));
+                    return Ok((r.msg, label));
                 }
+                Ok((Ok(r), u)) => fallback = Some((r.msg, u.target.label())),
                 Ok((Err(e), u)) => last = format!("{}: {e}", u.target.label()),
                 Err(e) => last = format!("join: {e}"),
             }
         }
-        Err(last)
+
+        // Every racer failed or returned an error code: give the members that
+        // were not raced a chance instead of reporting a failure while a usable
+        // upstream sits idle (only reachable once a group has more members than
+        // `concurrent`).
+        for m in self.members.iter().skip(self.concurrent) {
+            match m.query(req).await {
+                Ok(r) if r.usable => {
+                    m.adopted.fetch_add(1, Ordering::Relaxed);
+                    return Ok((r.msg, m.target.label()));
+                }
+                Ok(r) => {
+                    if fallback.is_none() {
+                        fallback = Some((r.msg, m.target.label()));
+                    }
+                }
+                Err(e) => last = format!("{}: {e}", m.target.label()),
+            }
+        }
+        match fallback {
+            Some((msg, label)) => Ok((msg, label)),
+            None => Err(last),
+        }
     }
 }
 
@@ -452,12 +512,41 @@ mod tests {
             "tcp://8.8.8.8:53",
             "https://dns.google/dns-query",
             "https://1.1.1.1",
+            "https://[2606:4700:4700::1111]/dns-query",
+            "https://[2606:4700:4700::1111]:8443/dns-query@1.2.3.4",
             "http://127.0.0.1:8080/dns-query",
             "223.5.5.5",
         ] {
             let once = parse_target(spec).unwrap_or_else(|e| panic!("{spec}: {e}")).label();
             let twice = parse_target(&once).unwrap_or_else(|e| panic!("{once}: {e}")).label();
             assert_eq!(once, twice, "label not stable for {spec}");
+        }
+    }
+
+    /// An IPv6 literal in a URL has to keep its brackets, otherwise the colons
+    /// parse as a port separator and the request goes to a host called `2606`.
+    #[test]
+    fn ipv6_doh_url_keeps_its_brackets() {
+        let t = parse_target("https://[2606:4700:4700::1111]/dns-query").unwrap();
+        assert_eq!(t.label(), "https://[2606:4700:4700::1111]:443/dns-query");
+        match t {
+            Target::Doh { host, port, .. } => {
+                assert_eq!(host, "2606:4700:4700::1111", "resolve() wants the bare host");
+                assert_eq!(port, 443);
+            }
+            _ => panic!("not a DoH target"),
+        }
+    }
+
+    /// `@dial_ip` must connect on the URL's own port, not a hardcoded 443.
+    #[test]
+    fn dial_ip_uses_the_configured_port() {
+        match parse_target("http://dns.example:8080/dns-query@127.0.0.1").unwrap() {
+            Target::Doh { port, dial, .. } => {
+                assert_eq!(port, 8080);
+                assert_eq!(dial, Some("127.0.0.1".parse().unwrap()));
+            }
+            _ => panic!("not a DoH target"),
         }
     }
 
