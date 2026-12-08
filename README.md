@@ -1,5 +1,12 @@
 # dnsdk
 
+> ## ⚠️ 免责声明
+>
+> **本项目仅供娱乐与个人学习，未验证各类环境**（不同 macOS 版本、不同 sing-box 版本、不同网络与运营商），
+> 目前**仅作者本人在自己的机器上测试使用**。**不建议投入安装或日常使用**。
+> 若你仍然要试，请自行承担全部后果——包括但不限于 DNS 解析中断、网络不可用、系统代理配置被影响。
+> 代码按 MIT 协议「按原样」提供，不附带任何担保。
+
 本机 DNS 分流器，用 Rust 重写 [mosdns](https://github.com/IrineSistiana/mosdns) 在本机实际启用的那部分逻辑，
 针对「sing-box + mosdns + FakeIP」的单机拓扑做了裁剪与固化。
 
@@ -818,6 +825,27 @@ rustup component add clippy    # 可选，装上后可跑 cargo clippy --release
 
 ---
 
+## 致谢
+
+这个项目不是从零发明的，分流规则、配置结构、乃至很多「为什么这么写」的判断，都来自别人的工作：
+
+- [**yyysuo/mosdns**](https://github.com/yyysuo/mosdns) —— **本项目的直接来源**。本机的
+  `cus/mosdns/{config_custom.yaml, sub_config/*}` 就是这套定制配置，dnsdk 的 `domain_mapper`
+  语义、`sub_config` 分序、学习列表（记忆直连/代理/无V4/无V6）、`:7777/:8888/:2222` 三个节点解析口、
+  乃至「表外域名先带 ECS 查 8.8.8.8」这类细节，全部是对它的逐行复刻。没有这份配置就没有 dnsdk。
+- [IrineSistiana/mosdns](https://github.com/IrineSistiana/mosdns) —— 原版 DNS 转发器，插件模型与
+  `sequence` / `domain_mapper` / `cache` 的设计出处。
+- [SagerNet/sing-box](https://github.com/SagerNet/sing-box) —— FakeIP 服务与 SOCKS5 出站，
+  dnsdk 只做 DNS 判定，真正的地址分配与出站都在它这里。
+- [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) —— `.srs` 规则集来源，
+  `deploy/fetch-data.sh` 默认就下载它的 sing 分支。
+- [yyysuo/firetv](https://github.com/yyysuo/firetv) —— AdGuard 的 `httpdns` 规则列表。
+- [AdGuard](https://adguard.com/kb/general/ad-filtering/create-own-filters/) —— 规则语法与过滤列表格式。
+
+以及所有在维护 geosite / geoip / 广告过滤列表的志愿者——规则集才是这类工具真正值钱的部分。
+
+---
+
 ## 附：变更记录
 
 ### 0.1.9（2026-12-08）
@@ -832,6 +860,7 @@ rustup component add clippy    # 可选，装上后可跑 cargo clippy --release
 3. 动作记为 `代理(真实IP·ECS)`、命中集合 `强制国外(ECS)`；`foreign_ecs` 组被删或禁用时
    自动退回 `foreign`，端口不会变成黑洞。
 4. 测试 29 个（命名空间断言扩到 4 个入口，新增一条「仓库里的 config.toml 能被解析」）。
+5. 公开前补上免责声明与致谢（yyysuo/mosdns 是本项目的直接来源）。
 
 ### 0.1.8（2026-12-08）
 
