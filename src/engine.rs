@@ -167,6 +167,17 @@ fn route_v6(marks: u32) -> (Route, u8) {
     }
 }
 
+/// The mark `route_v4` would actually pick for this mark set.
+///
+/// A name can match several sets at once (`灰名单|记忆代理|订阅代理`), and the log
+/// shows all of them because that is what was matched. But only **one** of them
+/// decided the answer, and it is the first hit in `route_v4`'s chain — not the
+/// first one in the string, which is sorted by mark number. Exposed so the UI can
+/// highlight the one that mattered instead of leaving the reader to guess.
+pub fn driving_mark(marks: u32) -> u8 {
+    route_v4(marks).1
+}
+
 /// Which side a non-`A`/`AAAA` query belongs to, and the mark to show for it.
 ///
 /// There is no FakeIP for these types, so every mark that `route_v4` would have
@@ -1532,6 +1543,30 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The log lists every set a name matched, ordered by mark number. The
+    /// highlight must follow `route_v4`'s chain instead — otherwise a name that
+    /// is in both 灰名单 and 订阅代理 would highlight the wrong pill.
+    #[test]
+    fn driving_mark_is_route_v4_order_not_mark_number() {
+        let grey_and_geosite =
+            rules::bit(rules::MARK_GREY) | rules::bit(rules::MARK_GEOSITE_NOCN);
+        assert_eq!(driving_mark(grey_and_geosite), rules::MARK_GREY);
+        assert_eq!(rules::mark_tag(driving_mark(grey_and_geosite)), "灰名单");
+
+        // 订阅代理补充 is mark 15, 订阅代理 is 14, but the chain checks 15 first.
+        let both_subs = rules::bit(rules::MARK_GEOSITE_NOCN) | rules::bit(rules::MARK_CUSNOCN);
+        assert_eq!(driving_mark(both_subs), rules::MARK_CUSNOCN);
+
+        // 白名单 outranks everything except the realip filter.
+        let white_and_grey = rules::bit(rules::MARK_WHITE) | rules::bit(rules::MARK_GREY);
+        assert_eq!(driving_mark(white_and_grey), rules::MARK_GREY);
+        let realip_and_grey = rules::bit(rules::MARK_REALIP) | rules::bit(rules::MARK_GREY);
+        assert_eq!(driving_mark(realip_and_grey), rules::MARK_REALIP);
+
+        // Nothing matched → the unknown mark, which no pill will ever equal.
+        assert_eq!(driving_mark(0), rules::MARK_UNKNOWN);
+    }
 
     /// The panel sends both boxes at once, so the validators are the only thing
     /// standing between a typo and a group that cannot answer at all.

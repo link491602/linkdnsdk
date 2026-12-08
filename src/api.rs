@@ -434,6 +434,7 @@ fn logs_json(engine: &Arc<Engine>, limit: usize, q: &str) -> Vec<u8> {
             "name": name,
             "qtype": qtype,
             "mark": mark,
+            "mark_tag": rules::mark_tag(mark),
             "tag": tags,
             "action": action,
             "upstream": upstream,
@@ -475,6 +476,7 @@ fn slow_json(engine: &Arc<Engine>, limit: usize) -> Vec<u8> {
                 "name": e.name,
                 "qtype": e.qtype,
                 "mark": e.mark,
+                "mark_tag": rules::mark_tag(e.mark),
                 "tag": e.tags,
                 "action": e.action,
                 "upstream": e.upstream,
@@ -1356,9 +1358,19 @@ fn set_switch(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
 fn match_json(engine: &Arc<Engine>, query: &str) -> Vec<u8> {
     let name = qparam(query, "name").map(percent_decode).unwrap_or_default();
     let (marks, tags, route) = engine.inspect(&name);
-    json!({"name": name, "marks": marks, "tags": tags, "route_v4": route})
-        .to_string()
-        .into_bytes()
+    // `tags` lists every set that matched, ordered by mark number; the highlight
+    // has to follow `route_v4`'s chain instead, so ship the winning mark too.
+    let mark = crate::engine::driving_mark(marks);
+    json!({
+        "name": name,
+        "marks": marks,
+        "tags": tags,
+        "route_v4": route,
+        "mark": mark,
+        "mark_tag": rules::mark_tag(mark),
+    })
+    .to_string()
+    .into_bytes()
 }
 
 const GROUP_NAMES: [&str; 4] = ["domestic", "foreign", "foreign_ecs", "fakeip"];

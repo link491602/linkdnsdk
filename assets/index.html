@@ -409,6 +409,11 @@
     border-radius: 6px; background: var(--surface-2);
     border: 1px solid var(--line); color: var(--text-2);
   }
+  /* 多个集合同时命中时，只有一条真正决定了走向：把它高亮出来。 */
+  .pill.hi {
+    color: var(--accent); border-color: var(--accent);
+    background: var(--accent-soft); font-weight: 500;
+  }
 
   /* ---------- rules ---------- */
   .rule-grid {
@@ -1756,7 +1761,11 @@ async function doMatch() {
     out.innerHTML =
       '<div class="row"><span class="k">域名</span><span class="mono">' + esc(m.name) + "</span></div>" +
       '<div class="row"><span class="k">命中集合</span><span>' +
-        (m.tags ? m.tags.split("|").map(function (t) { return '<span class="pill">' + esc(t) + "</span>"; }).join(" ")
+        (m.tags ? m.tags.split("|").map(function (t) {
+          var hi = t === m.mark_tag;
+          return '<span class="pill' + (hi ? " hi" : "") + '"' +
+            (hi ? ' title="决定本次走向的就是这一条"' : "") + ">" + esc(t) + "</span>";
+        }).join(" ")
                : '<span class="dim">未命中</span>') +
       "</span></div>" +
       '<div class="row"><span class="k">v4 走向</span><span class="pill">' + esc(m.route_v4) + "</span></div>" +

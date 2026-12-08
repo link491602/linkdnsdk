@@ -284,6 +284,13 @@
     background: var(--surface-2); color: var(--dim);
     margin: 1px 3px 1px 0; display: inline-block; white-space: nowrap;
   }
+  /* 一个域名常常同时命中好几个集合，但真正决定走向的只有一个。生效的那条
+     用 accent 高亮，其余保持灰色——否则「灰名单|记忆代理|订阅代理」看起来
+     像是四条规则一起生效。 */
+  .pill.hi {
+    color: var(--accent); border-color: var(--accent);
+    background: var(--accent-soft); font-weight: 500;
+  }
 
   .btn {
     font: inherit; font-size: 13px; line-height: 1.4;
@@ -513,7 +520,12 @@ function render() {
       var t = new Date(r.t * 1000);
       var hh = p2(t.getHours()) + ":" + p2(t.getMinutes()) + ":" + p2(t.getSeconds());
       var tags = r.tag
-        ? r.tag.split("|").filter(Boolean).map(function (x) { return '<span class="pill">' + esc(x) + "</span>"; }).join("")
+        ? r.tag.split("|").filter(Boolean).map(function (x) {
+            var hi = x === r.mark_tag;
+            return '<span class="pill' + (hi ? " hi" : "") + '"' +
+              (hi ? ' title="这条决定了本次走向（' + esc(r.mark_tag) + ' 优先于其余命中集合）"' : "") +
+              ">" + esc(x) + "</span>";
+          }).join("")
         : '<span class="dim">—</span>';
       return "<tr>" +
         '<td class="t">' + hh + "</td>" +
