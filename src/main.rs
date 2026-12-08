@@ -141,17 +141,13 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "-c" | "--config" => {
-                if i + 1 < args.len() {
-                    cfg_path = PathBuf::from(&args[i + 1]);
-                    i += 1;
-                }
+            "-c" | "--config" if i + 1 < args.len() => {
+                cfg_path = PathBuf::from(&args[i + 1]);
+                i += 1;
             }
-            "-d" | "--dir" => {
-                if i + 1 < args.len() {
-                    work_dir = PathBuf::from(&args[i + 1]);
-                    i += 1;
-                }
+            "-d" | "--dir" if i + 1 < args.len() => {
+                work_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
             }
             _ => {}
         }

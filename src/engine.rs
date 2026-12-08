@@ -90,7 +90,7 @@ fn top_insert(m: &mut HashMap<String, u64>, name: &str) {
     }
     if m.len() >= TOP_CAP {
         for v in m.values_mut() {
-            *v = (*v + 1) / 2;
+            *v = (*v).div_ceil(2);
         }
         m.retain(|_, v| *v > 1);
         if m.len() >= TOP_CAP {
@@ -279,6 +279,10 @@ pub struct LogEntry {
     pub ms: u32,
 }
 
+/// Flattened log row, in the order the API layer destructures it:
+/// `(t, name, qtype, mark, tags, action, upstream, answers, ms)`.
+pub type LogTuple = (u64, String, &'static str, u8, String, &'static str, String, String, u32);
+
 /// Compact rendering of the answer section for the audit log.
 ///
 /// Keeps at most three addresses (the first three are the ones a client is most
@@ -332,10 +336,7 @@ impl LogRing {
             Err(_) => Vec::new(),
         }
     }
-    pub fn snapshot(
-        &self,
-        limit: usize,
-    ) -> Vec<(u64, String, &'static str, u8, String, &'static str, String, String, u32)> {
+    pub fn snapshot(&self, limit: usize) -> Vec<LogTuple> {
         self.rows(limit)
             .into_iter()
             .map(|e| {
@@ -822,7 +823,7 @@ impl Engine {
     pub fn top_domains(&self, limit: usize) -> Vec<(String, u64)> {
         let m = self.top.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<(String, u64)> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        v.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
         v.truncate(limit);
         v
     }

@@ -64,6 +64,10 @@ pub struct Hit {
     pub ttl_left: u32,
 }
 
+/// Raw fields copied out under the lock, before the (lock-free) decoding step
+/// that turns them into a [`Row`].
+type Picked = (String, u16, u64, bool, String, bool, Vec<u8>);
+
 /// One row of the cache listing shown in the WebUI.
 pub struct Row {
     pub name: String,
@@ -175,7 +179,7 @@ impl Cache {
         // Parsing a DNS message and formatting addresses is the expensive part
         // and it needs no lock at all — doing it here used to freeze every
         // query for as long as the panel took to render.
-        let picked: Vec<(String, u16, u64, bool, String, bool, Vec<u8>)> = {
+        let picked: Vec<Picked> = {
             let inner = match self.inner.lock() {
                 Ok(i) => i,
                 Err(_) => return Vec::new(),
@@ -186,7 +190,7 @@ impl Cache {
                 .filter(|(_, e)| e.expire >= horizon)
                 .map(|(k, e)| (e.stored, k))
                 .collect();
-            keys.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            keys.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
             keys.truncate(limit);
             keys.into_iter()
                 .filter_map(|(_, k)| {

@@ -1098,7 +1098,7 @@ async fn edit_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String
     });
 
     if let Some((idx, _)) = orig.as_ref() {
-        if &target == &orig_file {
+        if target == orig_file {
             let mut arr = read_desc(cfg, &orig_file)?;
             arr[*idx] = entry;
             write_json_pretty(&dir.join(&orig_file), &arr)?;

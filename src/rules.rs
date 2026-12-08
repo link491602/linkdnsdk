@@ -876,7 +876,7 @@ mod tests {
         assert!(s.fresh_exact("static.example", 100_000), "静态条目永不过期");
         // 失效只是「忽略」，条目本身还在，等 Classify 重新判定后刷新日期。
         assert_eq!(s.fresh_len(105), 2);
-        assert!(s.add_exact_day("stale.example", 105) == false);
+        assert!(!s.add_exact_day("stale.example", 105));
         assert!(s.fresh_exact("stale.example", 105), "重新学习后立刻恢复");
     }
 

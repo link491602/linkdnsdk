@@ -295,10 +295,8 @@ fn build_client(target: &Target, socks5: Option<&str>, timeout: Duration) -> req
         .pool_max_idle_per_host(4)
         .tcp_nodelay(true)
         .use_rustls_tls();
-    if let Target::Doh { host, port, dial, .. } = target {
-        if let Some(ip) = dial {
-            b = b.resolve(host, SocketAddr::new(*ip, *port));
-        }
+    if let Target::Doh { host, port, dial: Some(ip), .. } = target {
+        b = b.resolve(host, SocketAddr::new(*ip, *port));
     }
     if let Some(s5) = socks5 {
         if !s5.is_empty() {
