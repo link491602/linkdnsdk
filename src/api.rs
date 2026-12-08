@@ -204,6 +204,16 @@ async fn route(
                 json!({"error": e}).to_string().into_bytes(),
             ),
         },
+        // Add / edit / delete one rule set. Separate from `/toggle` because it
+        // may have to fetch the file before the entry is worth writing.
+        ("POST", "/api/rules/set") => match edit_srs_set(engine, body).await {
+            Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
+            Err(e) => (
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e}).to_string().into_bytes(),
+            ),
+        },
         ("GET", "/api/lists") => {
             let name = qparam(query, "name").unwrap_or("");
             match read_list(&engine.cfg.rules, name) {
@@ -773,6 +783,344 @@ async fn update_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, Stri
     Ok(json!({"updated": name, "rule_count": count, "reload": report}))
 }
 
+/// Type key → panel label → the descriptor file shipped for it.
+///
+/// The key is what `rules.rs` matches on; the label is what the edit form shows.
+/// "订阅直连 / 订阅代理" is the distinction the operator actually thinks in, so it
+/// leads the label instead of the raw `cuscn` / `cusnocn`.
+const SRS_TYPES: &[(&str, &str, &str)] = &[
+    ("geositecn", "中国域名 → 直连", "srs/geositecn.json"),
+    ("geositenocn", "非中国域名 → 代理", "srs/geositenocn.json"),
+    ("geoipcn", "中国 IP → 直连", "srs/geoipcn.json"),
+    ("cuscn", "订阅直连", "srs/cuscn.json"),
+    ("cusnocn", "订阅代理", "srs/cusnocn.json"),
+];
+
+/// The three the split cannot work without: `geosite_cn` says "this is a Chinese
+/// domain", `geosite_nocn` the opposite, `geoip_cn` decides whether an answer may
+/// be served directly. Removing the last one of these turns every unknown answer
+/// into "cannot classify", which in leak mode means it never reaches a proxy.
+const SRS_MANDATORY: &[&str] = &["geositecn", "geositenocn", "geoipcn"];
+
+fn srs_default_file(ty: &str) -> Option<&'static str> {
+    SRS_TYPES.iter().find(|(k, _, _)| *k == ty).map(|(_, _, f)| *f)
+}
+
+fn read_desc(cfg: &crate::config::RulesCfg, rel: &str) -> Result<Vec<Value>, String> {
+    let path = std::path::Path::new(&cfg.dir).join(rel);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {rel}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("parse {rel}: {e}"))
+}
+
+/// Every `(descriptor file, entry)` pair across the declared descriptors.
+fn all_srs_entries(cfg: &crate::config::RulesCfg) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for rel in &cfg.srs_config {
+        if let Ok(arr) = read_desc(cfg, rel) {
+            for e in arr {
+                out.push((rel.clone(), e));
+            }
+        }
+    }
+    out
+}
+
+fn count_srs_type(cfg: &crate::config::RulesCfg, ty: &str) -> usize {
+    all_srs_entries(cfg)
+        .iter()
+        .filter(|(_, e)| e.get("type").and_then(|x| x.as_str()) == Some(ty))
+        .count()
+}
+
+/// Which descriptor file should hold a set of this type.
+///
+/// Preferred: a declared file that already holds one of this type — that is
+/// where `load_store` will look, and where the operator expects it. Falls back to
+/// the shipped filename, but only when `config.toml` declares it: an entry
+/// written into an undeclared file would show up in the panel and never load.
+fn srs_file_for_type(cfg: &crate::config::RulesCfg, ty: &str) -> Result<String, String> {
+    for rel in &cfg.srs_config {
+        if let Ok(arr) = read_desc(cfg, rel) {
+            if arr.iter().any(|e| e.get("type").and_then(|x| x.as_str()) == Some(ty)) {
+                return Ok(rel.clone());
+            }
+        }
+    }
+    let def = srs_default_file(ty).ok_or_else(|| format!("未知类型: {ty}"))?;
+    if cfg.srs_config.iter().any(|r| r == def) {
+        return Ok(def.to_string());
+    }
+    Err(format!("config.toml 的 srs_config 未声明 {def}，写进去不会被加载"))
+}
+
+/// `files` is either a string or an array of strings in the mosdns schema.
+fn srs_files_string(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
+    }
+}
+
+/// Count the rules in a local file, whichever format it is.
+fn count_rules(p: &std::path::Path) -> usize {
+    match p.extension().and_then(|e| e.to_str()) {
+        Some("srs") => crate::srs::load(p).map(|d| d.rule_count()).unwrap_or(0),
+        _ => std::fs::read_to_string(p)
+            .map(|t| {
+                t.lines()
+                    .filter(|l| {
+                        let l = l.trim();
+                        !l.is_empty() && !l.starts_with('#')
+                    })
+                    .count()
+            })
+            .unwrap_or(0),
+    }
+}
+
+/// The editable shape of one rule set, already validated.
+struct SetForm {
+    name: String,
+    ty: String,
+    files: Vec<String>,
+    url: String,
+    auto_update: bool,
+    enabled: bool,
+    interval: u64,
+}
+
+impl SetForm {
+    fn parse(v: &Value) -> Result<Self, String> {
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err("名称不能为空".into());
+        }
+        if name.chars().count() > 64 {
+            return Err("名称最长 64 个字符".into());
+        }
+        let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if srs_default_file(&ty).is_none() {
+            let list: Vec<&str> = SRS_TYPES.iter().map(|(k, _, _)| *k).collect();
+            return Err(format!("类型必须是 {} 之一", list.join(" / ")));
+        }
+        let files: Vec<String> = srs_files_string(v.get("files"))
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if files.is_empty() {
+            return Err("本地文件路径不能为空".into());
+        }
+        for f in &files {
+            // The path is joined onto `rules.dir`; anything that can climb out of
+            // it is a bug or an attack, not a configuration.
+            if f.starts_with('/') || f.contains("..") || f.contains('\\') {
+                return Err(format!("本地文件路径必须是 data 目录下的相对路径: {f}"));
+            }
+        }
+        let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err("清单网址必须 http:// 或 https:// 开头".into());
+        }
+        let interval = v
+            .get("update_interval_hours")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(24);
+        if !(1..=720).contains(&interval) {
+            return Err("更新间隔要在 1 ~ 720 小时之间".into());
+        }
+        Ok(Self {
+            name,
+            ty,
+            files,
+            url,
+            auto_update: v.get("auto_update").and_then(|x| x.as_bool()).unwrap_or(false),
+            enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+            interval,
+        })
+    }
+}
+
+/// `POST /api/rules/set` — add / edit / delete one rule set.
+///
+/// `{op:"add"|"update"|"delete", file?, name?, set:{name,type,files,url,
+/// auto_update,update_interval_hours,enabled}}`
+///
+/// `file` + `name` identify the *original* entry and are required for `update`
+/// and `delete`. Everything else comes from `set`, so renaming and retyping are
+/// the same operation: remove the old element, insert the new one.
+///
+/// Adding fetches the URL when the local file is missing. An entry whose file
+/// does not exist loads as zero rules, which in the panel is indistinguishable
+/// from a broken set — better to fail the save than to leave that behind.
+async fn edit_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String> {
+    let cfg = &engine.cfg.rules;
+    let dir = std::path::Path::new(&cfg.dir);
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("add");
+    let orig_file = v.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let orig_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+    if op == "delete" {
+        if orig_file.is_empty() || orig_name.is_empty() {
+            return Err("缺少 file / name".into());
+        }
+        let mut arr = read_desc(cfg, &orig_file)?;
+        let idx = arr
+            .iter()
+            .position(|e| e.get("name").and_then(|x| x.as_str()) == Some(orig_name.as_str()))
+            .ok_or_else(|| format!("{orig_file} 中没有名为 {orig_name} 的规则集"))?;
+        let ty = arr[idx].get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if SRS_MANDATORY.contains(&ty.as_str()) && count_srs_type(cfg, &ty) <= 1 {
+            return Err(format!("「{orig_name}」是必需的规则集（{ty}），删掉后分流会失效"));
+        }
+        arr.remove(idx);
+        write_json_pretty(&dir.join(&orig_file), &arr)?;
+        let report = reload_rules(engine)?;
+        crate::log_info!("srs deleted: {orig_name} ({orig_file})");
+        // The local `.srs` is left on disk on purpose: deleting a 20 MB rule set
+        // because someone clicked × is not something a panel should do quietly.
+        return Ok(json!({"op": "delete", "name": orig_name, "reload": report}));
+    }
+
+    if op != "add" && op != "update" {
+        return Err(format!("未知操作: {op}"));
+    }
+    let form = SetForm::parse(v.get("set").ok_or("缺少 set")?)?;
+
+    // Locate the original element (update only) before any name check, so
+    // "rename to itself" is not reported as a duplicate.
+    let orig = if op == "update" {
+        if orig_file.is_empty() || orig_name.is_empty() {
+            return Err("缺少 file / name".into());
+        }
+        let arr = read_desc(cfg, &orig_file)?;
+        let idx = arr
+            .iter()
+            .position(|e| e.get("name").and_then(|x| x.as_str()) == Some(orig_name.as_str()))
+            .ok_or_else(|| format!("{orig_file} 中没有名为 {orig_name} 的规则集"))?;
+        let old = arr[idx].clone();
+        let old_ty = old.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        // Retyping a mandatory set is the same as deleting it.
+        if old_ty != form.ty
+            && SRS_MANDATORY.contains(&old_ty.as_str())
+            && count_srs_type(cfg, &old_ty) <= 1
+        {
+            return Err(format!("「{orig_name}」是必需的规则集（{old_ty}），不能改类型"));
+        }
+        Some((idx, old))
+    } else {
+        None
+    };
+
+    // Names identify a set in the panel (`file` + `name`), so a duplicate
+    // anywhere would make the row ambiguous.
+    for (f, e) in all_srs_entries(cfg) {
+        if e.get("name").and_then(|x| x.as_str()) != Some(form.name.as_str()) {
+            continue;
+        }
+        let is_self = f == orig_file && e.get("name").and_then(|x| x.as_str()) == Some(orig_name.as_str());
+        if !is_self {
+            return Err(format!("已存在同名规则集「{}」（在 {f}）", form.name));
+        }
+    }
+
+    let target = srs_file_for_type(cfg, &form.ty)?;
+
+    let mut rule_count = orig
+        .as_ref()
+        .and_then(|(_, e)| e.get("rule_count"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let mut last_updated = orig
+        .as_ref()
+        .and_then(|(_, e)| e.get("last_updated"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // Fetch immediately when a file is missing and a URL is known.
+    let missing: Vec<&String> = form.files.iter().filter(|f| !dir.join(f).exists()).collect();
+    if !missing.is_empty() {
+        if form.url.is_empty() {
+            return Err(format!(
+                "本地文件 {} 不存在，又没有填清单网址，无法下载",
+                missing[0]
+            ));
+        }
+        let socks5 = engine.socks5();
+        let bytes = download(&form.url, &socks5).await?;
+        for f in &form.files {
+            let p = dir.join(f);
+            if let Some(par) = p.parent() {
+                std::fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
+            }
+            std::fs::write(&p, &bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+        }
+        rule_count = form.files.iter().map(|f| count_rules(&dir.join(f))).sum::<usize>() as u64;
+        last_updated = now_iso8601();
+        crate::log_info!("srs {op}: downloaded {} ({} bytes)", form.url, bytes.len());
+    } else {
+        // Files are already on disk: recount only when the path changed (a new
+        // set, or an edit that points elsewhere). Reparsing a 20 MB `.srs` on
+        // every rename would be pointless.
+        let files_changed = orig
+            .as_ref()
+            .map(|(_, e)| srs_files_string(e.get("files")) != form.files.join(", "))
+            .unwrap_or(true);
+        if files_changed {
+            rule_count = form.files.iter().map(|f| count_rules(&dir.join(f))).sum::<usize>() as u64;
+        }
+    }
+
+    let files_value = if form.files.len() == 1 {
+        json!(form.files[0])
+    } else {
+        json!(form.files)
+    };
+    let entry = json!({
+        "name": form.name,
+        "type": form.ty,
+        "files": files_value,
+        "url": form.url,
+        "enabled": form.enabled,
+        "auto_update": form.auto_update,
+        "update_interval_hours": form.interval,
+        "rule_count": rule_count,
+        "last_updated": last_updated,
+    });
+
+    if let Some((idx, _)) = orig.as_ref() {
+        if &target == &orig_file {
+            let mut arr = read_desc(cfg, &orig_file)?;
+            arr[*idx] = entry;
+            write_json_pretty(&dir.join(&orig_file), &arr)?;
+        } else {
+            // Moving between descriptors: drop it from the old one first, so a
+            // failure here leaves the original untouched instead of duplicated.
+            let mut old = read_desc(cfg, &orig_file)?;
+            old.remove(*idx);
+            write_json_pretty(&dir.join(&orig_file), &old)?;
+            let mut arr = read_desc(cfg, &target)?;
+            arr.push(entry);
+            write_json_pretty(&dir.join(&target), &arr)?;
+        }
+    } else {
+        let mut arr = read_desc(cfg, &target)?;
+        arr.push(entry);
+        write_json_pretty(&dir.join(&target), &arr)?;
+    }
+
+    let report = reload_rules(engine)?;
+    crate::log_info!("srs {op}: {} -> {target}", form.name);
+    Ok(json!({"op": op, "name": form.name, "file": target, "rule_count": rule_count, "reload": report}))
+}
+
 /// Fetch `url`, optionally through the same socks5 the foreign group uses
 /// (GitHub raw is unreachable from the mainland without it).
 async fn download(url: &str, socks5: &str) -> Result<Vec<u8>, String> {
@@ -1146,6 +1494,46 @@ fn set_group_settings(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule-set form is the only place a hand-typed path reaches `rules.dir`,
+    /// so the guards here are what keeps `../../etc/passwd` out of the loader.
+    #[test]
+    fn srs_form_rejects_bad_input() {
+        let ok = json!({
+            "name": "测试集", "type": "cusnocn", "files": "srs/a.srs",
+            "url": "https://example.com/a.srs", "auto_update": true,
+            "enabled": true, "update_interval_hours": 12
+        });
+        let f = SetForm::parse(&ok).expect("valid form");
+        assert_eq!(f.name, "测试集");
+        assert_eq!(f.files, vec!["srs/a.srs".to_string()]);
+        assert_eq!(f.interval, 12);
+        assert!(f.auto_update && f.enabled);
+
+        let bad = |patch: Value| -> bool {
+            let mut v = ok.clone();
+            for (k, x) in patch.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            SetForm::parse(&v).is_err()
+        };
+        assert!(bad(json!({"name": "  "})));
+        assert!(bad(json!({"type": "bogus"})));
+        assert!(bad(json!({"files": ""})));
+        assert!(bad(json!({"files": "/etc/passwd"})));
+        assert!(bad(json!({"files": "srs/../../etc/passwd"})));
+        assert!(bad(json!({"files": "srs\\a.srs"})));
+        assert!(bad(json!({"url": "ftp://x"})));
+        assert!(bad(json!({"update_interval_hours": 0})));
+        assert!(bad(json!({"update_interval_hours": 721})));
+
+        // An array of paths is legal in the mosdns schema and must round-trip
+        // through the single text box the panel shows.
+        let multi = json!({"name": "m", "type": "cusnocn", "files": ["srs/a.srs", "srs/b.srs"]});
+        assert_eq!(srs_files_string(multi.get("files")), "srs/a.srs, srs/b.srs");
+        let f = SetForm::parse(&multi).expect("array files");
+        assert_eq!(f.files.len(), 2);
+    }
 
     #[test]
     fn percent_decode_handles_escapes_and_plus() {

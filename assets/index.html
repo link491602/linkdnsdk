@@ -303,7 +303,7 @@
   .btn:disabled { opacity: .45; cursor: default; }
   .btn:disabled:hover { background: var(--surface); }
 
-  input[type=text], select {
+  input[type=text], input[type=number], select {
     font: inherit; font-size: 13px;
     background: var(--surface); color: var(--text);
     border: 1px solid var(--line-2); border-radius: 9px;
@@ -311,7 +311,8 @@
     transition: border-color .15s, box-shadow .15s;
   }
   input[type=text] { font-family: var(--mono); font-size: 12.5px; width: 100%; }
-  input[type=text]:focus, select:focus {
+  input[type=number] { font-family: var(--mono); font-size: 12.5px; width: 100%; }
+  input[type=text]:focus, input[type=number]:focus, select:focus {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
@@ -422,6 +423,21 @@
   .btn.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
   .btn.danger:hover { background: var(--bad); filter: brightness(1.07); }
   .modal .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------- form modal (rule-set editor) ---------- */
+  .modal.form { max-width: 540px; }
+  .fgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; margin: 2px 0 12px; }
+  .fgrid label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--text-2); }
+  .fgrid label.wide { grid-column: 1 / -1; }
+  /* 更新间隔 + 两个开关并排：开关没有输入框，塞进 1fr 列里会和邻居的标签挤在一起。 */
+  .fgrid .frow { grid-column: 1 / -1; display: flex; align-items: flex-end; gap: 20px; flex-wrap: wrap; }
+  .fgrid .frow .fnum { flex: 0 0 150px; }
+  .fgrid .frow .fsw { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); padding-bottom: 7px; }
+  .fgrid label.swrow { flex-direction: row; align-items: center; justify-content: space-between; }
+  .fgrid label.swrow > span { flex: 1; }
+  .modal.form p.fhint { margin: 0 0 14px; font-size: 12px; line-height: 1.65; color: var(--dim); }
+  .modal.form p.fhint.err { color: var(--bad); }
+  @media (max-width: 560px) { .fgrid { grid-template-columns: 1fr; } }
 
   /* ---------- list modal (drill-down) ---------- */
   .modal.wide { max-width: 880px; padding: 18px 20px 14px; }
@@ -603,13 +619,19 @@
         <th style="width:54px">启用</th>
         <th>名称</th>
         <th style="width:110px">类型</th>
-        <th class="num" style="width:96px">条目数</th>
+        <th class="num" style="width:88px">条目数</th>
         <th style="width:150px">上次更新</th>
-        <th class="num" style="width:76px"></th>
+        <th class="num" style="width:66px"></th>
+        <th class="num" style="width:66px"></th>
+        <th class="num" style="width:66px"></th>
       </tr>
     </thead><tbody></tbody></table></div>
-    <div class="pad" style="padding-top:2px">
-      <span class="hint">开关写回 <span class="mono">srs/*.json</span> 的 <span class="mono">enabled</span>；「更新」按 <span class="mono">url</span> 下载（经 socks5）并覆盖本地文件，重启后依然生效。</span>
+    <div class="pad" style="padding-top:2px; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+      <button class="btn ghost" id="srsAdd">＋ 添加规则集</button>
+      <span class="hint" style="flex:1 1 auto">开关写回 <span class="mono">srs/*.json</span> 的 <span class="mono">enabled</span>；「更新」按 <span class="mono">url</span> 下载（经 socks5）并覆盖本地文件，重启后依然生效。</span>
+    </div>
+    <div class="pad" style="padding-top:0">
+      <span class="hint">规则集是<b>先下载到本地再引用</b>：运行时只读 <span class="mono">data/srs/</span> 下的文件，断网也能正常解析；<span class="mono">url</span> 只在点「更新」时使用。「删除」只移除条目，<b>不删本地文件</b>；三个必需规则集（<span class="mono">geosite_cn</span> / <span class="mono">geosite_nocn</span> / <span class="mono">geoip_cn</span>）不给删除按钮。</span>
     </div>
   </section>
 
@@ -691,6 +713,48 @@
 <button class="fab" id="refreshBtn" title="立即刷新（页面每 30 秒自动刷新一次）" aria-label="刷新">
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1"/><path d="M20.5 4.2v5.2h-5.2"/></svg>
 </button>
+
+<div class="modal-back" id="fBack">
+  <div class="modal form" role="dialog" aria-modal="true" aria-labelledby="fTitle">
+    <h3 id="fTitle">添加规则集</h3>
+    <div class="fgrid">
+      <label class="wide">类型
+        <select id="fType">
+          <option value="cusnocn">订阅代理（走代理）</option>
+          <option value="cuscn">订阅直连</option>
+          <option value="geositecn">中国域名 → 直连（geositecn）</option>
+          <option value="geositenocn">非中国域名 → 代理（geositenocn）</option>
+          <option value="geoipcn">中国 IP → 直连（geoipcn）</option>
+        </select>
+      </label>
+      <label class="wide">名称
+        <input type="text" id="fName" placeholder="显示在列表里，全局唯一" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="wide">本地文件路径
+        <input type="text" id="fFiles" placeholder="srs/xxx.srs   相对 data 目录；多个用逗号分隔" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="wide">清单网址（URL）
+        <input type="text" id="fUrl" placeholder="https://… 留空 = 只用本地文件，不自动下载" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="frow">
+        <label class="fnum">更新间隔（小时）
+          <input type="number" id="fInterval" min="1" max="720" step="1" value="24">
+        </label>
+        <div class="fsw"><span>自动更新</span>
+          <button class="sw mini" id="fAuto" type="button" role="switch" aria-checked="false"><span class="track"></span></button>
+        </div>
+        <div class="fsw"><span>启用</span>
+          <button class="sw mini" id="fEnabled" type="button" role="switch" aria-checked="true"><span class="track"></span></button>
+        </div>
+      </div>
+    </div>
+    <p class="fhint" id="fHint"></p>
+    <div class="modal-f">
+      <button class="btn" id="fCancel">取消</button>
+      <button class="btn primary" id="fSave">保存</button>
+    </div>
+  </div>
+</div>
 
 <div class="modal-back" id="mBack">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
@@ -1150,14 +1214,20 @@ function fmtTime(s) {
 }
 
 /* --- rule sets (srs/*.json): switchable + updatable --- */
+var SRS_MANDATORY = ["geositecn", "geositenocn", "geoipcn"];
+
 function renderSrs(sets) {
   SRS_SETS = sets || [];
   var tb = $("srs").querySelector("tbody");
   if (!SRS_SETS.length) {
-    tb.innerHTML = '<tr><td colspan="6" class="empty">没有 srs 描述文件</td></tr>';
+    tb.innerHTML = '<tr><td colspan="8" class="empty">没有 srs 描述文件</td></tr>';
     return;
   }
+  // 必需类型只剩一条时不给删除按钮：删掉它，分流表里就只剩「未知」。
+  var perType = {};
+  SRS_SETS.forEach(function (s) { perType[s.type] = (perType[s.type] || 0) + 1; });
   tb.innerHTML = SRS_SETS.map(function (s, i) {
+    var locked = SRS_MANDATORY.indexOf(s.type) >= 0 && perType[s.type] <= 1;
     return '<tr data-i="' + i + '">' +
       '<td><button class="sw mini' + (s.enabled ? " on" : "") + '" data-act="toggle" title="' +
         (s.enabled ? "点击停用" : "点击启用") + '" aria-label="启用开关"><span class="track"></span></button></td>' +
@@ -1166,9 +1236,98 @@ function renderSrs(sets) {
       '<td class="num">' + fmt(s.rule_count) + "</td>" +
       '<td class="dim" style="font-size:12.5px">' + fmtTime(s.last_updated) + "</td>" +
       '<td class="num"><button class="btn ghost" data-act="update">更新</button></td>' +
+      '<td class="num"><button class="btn ghost" data-act="edit">编辑</button></td>' +
+      '<td class="num">' +
+        (locked ? "" : '<button class="btn ghost" data-act="delete" style="color:var(--bad)">删除</button>') +
+      "</td>" +
       "</tr>";
   }).join("");
 }
+
+/* ---------------- rule-set editor ---------------- */
+var F = { mode: "add", file: "", name: "" };
+
+function setSw(el, on) {
+  el.classList.toggle("on", !!on);
+  el.setAttribute("aria-checked", on ? "true" : "false");
+}
+function getSw(el) { return el.classList.contains("on"); }
+
+function filesToText(v) {
+  if (!v) return "";
+  if (typeof v === "string") return v;
+  return Array.isArray(v) ? v.join(", ") : "";
+}
+
+function openSrsForm(mode, s) {
+  F = { mode: mode, file: s ? s.file : "", name: s ? s.name : "" };
+  $("fTitle").textContent = mode === "add" ? "添加规则集" : "编辑规则集";
+  $("fType").value = s ? s.type : "cusnocn";
+  $("fName").value = s ? s.name : "";
+  $("fFiles").value = s ? filesToText(s.files) : "srs/";
+  $("fUrl").value = s ? (s.url || "") : "";
+  $("fInterval").value = s ? (s.update_interval_hours || 24) : 24;
+  setSw($("fAuto"), s ? s.auto_update : false);
+  setSw($("fEnabled"), s ? s.enabled : true);
+  // 必需类型只剩一条时锁住类型：换类型等于把它删掉，后端也会拒。
+  var perType = {};
+  SRS_SETS.forEach(function (x) { perType[x.type] = (perType[x.type] || 0) + 1; });
+  var locked = !!s && SRS_MANDATORY.indexOf(s.type) >= 0 && perType[s.type] <= 1;
+  $("fType").disabled = locked;
+  $("fHint").className = "fhint";
+  $("fHint").innerHTML = (mode === "add"
+    ? "按类型写进对应的 <span class=\"mono\">srs/*.json</span>；若本地文件不存在且填了网址，保存时会立即下载一次。"
+    : "改动写回 <span class=\"mono\">srs/*.json</span> 并立即重载。改网址不会自动下载，改完再点一次「更新」。") +
+    (locked ? "<br>这是必需的规则集，类型不可更改。" : "");
+  $("fBack").classList.add("on");
+  $("fName").focus();
+}
+
+function closeSrsForm() { $("fBack").classList.remove("on"); }
+
+$("fCancel").onclick = closeSrsForm;
+$("fBack").onclick = function (e) { if (e.target === $("fBack")) closeSrsForm(); };
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape" && $("fBack").classList.contains("on")) closeSrsForm();
+});
+$("fAuto").onclick = function () { setSw($("fAuto"), !getSw($("fAuto"))); };
+$("fEnabled").onclick = function () { setSw($("fEnabled"), !getSw($("fEnabled"))); };
+
+$("srsAdd").onclick = function () { openSrsForm("add", null); };
+
+$("fSave").onclick = async function () {
+  var btn = $("fSave");
+  var mode = F.mode;
+  var payload = {
+    op: mode,
+    file: F.file,
+    name: F.name,
+    set: {
+      name: $("fName").value.trim(),
+      type: $("fType").value,
+      files: $("fFiles").value.trim(),
+      url: $("fUrl").value.trim(),
+      auto_update: getSw($("fAuto")),
+      enabled: getSw($("fEnabled")),
+      update_interval_hours: parseInt($("fInterval").value, 10) || 24,
+    },
+  };
+  btn.disabled = true;
+  var old = btn.textContent;
+  btn.textContent = "保存中…";
+  try {
+    var d = await postJSON("/api/rules/set", payload);
+    closeSrsForm();
+    toast((mode === "add" ? "已添加 " : "已保存 ") + d.name + " · " + fmt(d.rule_count) + " 条", "okm");
+    await pollRest();
+  } catch (e) {
+    $("fHint").className = "fhint err";
+    $("fHint").textContent = "保存失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+};
 
 $("srs").addEventListener("click", async function (e) {
   var btn = e.target.closest("button[data-act]");
@@ -1177,11 +1336,24 @@ $("srs").addEventListener("click", async function (e) {
   var s = SRS_SETS[+tr.dataset.i];
   if (!s) return;
   var act = btn.dataset.act;
+  if (act === "edit") { openSrsForm("update", s); return; }
   btn.disabled = true;
   try {
     if (act === "toggle") {
       var d = await postJSON("/api/rules/toggle", { file: s.file, name: s.name, enabled: !s.enabled });
       toast((s.enabled ? "已停用 " : "已启用 ") + s.name + " · 重载 " + d.reloaded + " 个规则集", "okm");
+    } else if (act === "delete") {
+      var ok = await confirmDialog(
+        "删除规则集",
+        "将从 <span class=\"mono\">" + esc(s.file) + "</span> 移除条目：<br><span class=\"mono\">" +
+          esc(s.name) + "</span>（" + fmt(s.rule_count) + " 条）<br><br>" +
+          "本地文件 <span class=\"mono\">" + esc(filesToText(s.files)) + "</span> <b>不会被删除</b>，" +
+          "以后还能重新添加回来。",
+        "确认删除"
+      );
+      if (!ok) { btn.disabled = false; return; }
+      await postJSON("/api/rules/set", { op: "delete", file: s.file, name: s.name });
+      toast("已删除 " + s.name, "okm");
     } else {
       btn.textContent = "更新中…";
       var u = await postJSON("/api/rules/update", { file: s.file, name: s.name });
@@ -1189,7 +1361,7 @@ $("srs").addEventListener("click", async function (e) {
     }
     await pollRest();
   } catch (err) {
-    toast((act === "toggle" ? "切换失败：" : "更新失败：") + err.message, "err");
+    toast((act === "toggle" ? "切换失败：" : act === "delete" ? "删除失败：" : "更新失败：") + err.message, "err");
     if (act === "update") btn.textContent = "更新";
   } finally { btn.disabled = false; }
 });
