@@ -539,6 +539,24 @@ fn set_switch(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
     let mut sw = (*engine.sw.load_full()).clone();
     sw.set(name, value)?;
     engine.sw.store(Arc::new(sw));
+    // Cached packets were produced under the old policy. `leak_mode` decides
+    // which side an unknown name goes to; `block_invalid`, `block_aaaa` and
+    // `block_soa_ptr_https` decide whether an answer is suppressed at all;
+    // `adguard` changes the marks a name carries. Serving the old packet after
+    // the switch flips makes the panel look broken for a full TTL — plus the
+    // 3-day lazy window. Everything else (cache, route_learning, prefer_*) does
+    // not invalidate an answer that is already stored.
+    const POLICY: [&str; 5] = [
+        "leak_mode",
+        "block_invalid",
+        "block_aaaa",
+        "block_soa_ptr_https",
+        "adguard",
+    ];
+    if POLICY.contains(&name) {
+        let n = engine.cache.flush();
+        crate::log_info!("switch {name}={value}, cache flushed ({n} entries)");
+    }
     Ok(())
 }
 
