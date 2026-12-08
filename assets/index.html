@@ -643,7 +643,7 @@
         <th class="num">成功</th>
         <th class="num">失败</th>
         <th class="num">平均</th>
-        <th class="num" title="每分钟一次单发探测，即使该上游从不被采用也有数值">探测</th>
+        <th class="num" title="点「测试延迟」时对每个上游单发一次查询；即使该上游从不被采用也有数值">探测</th>
         <th class="num">采用</th>
         <th></th>
       </tr>
@@ -657,6 +657,14 @@
       <span class="hint">改动写入 <span class="mono" id="ovPath">state/upstreams.json</span>，重启后依然生效；config.toml 保持原样。</span>
       <span class="hint">并发竞速：同组同时查 N 路，<b>先返回者被采用、其余立即中止</b>，所以「成功 + 失败」可能小于「总查询」——差额就是被中止的次数。</span>
       <span class="hint">「探测」列由右上角「测试延迟」按需触发：单发查询、不参与竞速，所以从不获胜的上游也有延迟可看；不点就不发任何包。</span>
+    </div>
+    <div class="adder">
+      <span class="mono" style="font-size:12.5px;color:var(--text-2)">ECS</span>
+      <input type="text" id="ecsVal" placeholder="留空 = 不带 ECS。示例：240e:0:0:1::1（电信）/ 2408:8000::1（联通）/ 2409:8000::1（移动）" autocomplete="off" spellcheck="false">
+      <button class="btn primary" id="ecsSave">保存</button>
+      <span class="msg" id="ecsMsg"></span>
+      <span class="hint">只作用于 <span class="mono">foreign_ecs</span> 组：告诉国外上游「我在哪个网段」，让它返回离你更近的 CDN 节点。填你宽带所属运营商的一个地址即可，前缀长度固定 /24（v4）、/56（v6）。</span>
+      <span class="hint">保存后立即重建该组并生效，写入 <span class="mono" id="ecsPath">state/ecs.txt</span>；<b>install.sh 不会覆盖这个文件</b>，重新部署后依然保留。</span>
     </div>
   </section>
 
@@ -1013,6 +1021,43 @@ $("upAdd").onclick = async function () {
 };
 $("upAddr").addEventListener("keydown", function (e) {
   if (e.key === "Enter") $("upAdd").click();
+});
+
+/* ---------------- ECS ---------------- */
+function ecsFlash(text, cls) {
+  var el = $("ecsMsg");
+  el.textContent = text;
+  el.className = "msg " + (cls || "");
+  clearTimeout(ecsFlash._t);
+  ecsFlash._t = setTimeout(function () { el.textContent = ""; el.className = "msg"; }, 4000);
+}
+
+/* 只在输入框没被聚焦时回填，否则 30 秒轮询会把正在输入的值冲掉。 */
+async function loadEcs() {
+  try {
+    var d = await getJSON("/api/ecs");
+    if (document.activeElement !== $("ecsVal")) $("ecsVal").value = d.ecs || "";
+    if (d.file) $("ecsPath").textContent = d.file;
+  } catch (e) {}
+}
+
+$("ecsSave").onclick = async function () {
+  var btn = $("ecsSave");
+  var val = $("ecsVal").value.trim();
+  btn.disabled = true;
+  try {
+    var d = await postJSON("/api/ecs", { ecs: val });
+    $("ecsVal").value = d.ecs || "";
+    ecsFlash(d.ecs ? "已保存，foreign_ecs 组已重建" : "已清空，国外上游不再带 ECS", "okm");
+    try { renderUps(await getJSON("/api/upstreams")); } catch (e) {}
+  } catch (e) {
+    ecsFlash("保存失败：" + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+};
+$("ecsVal").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") $("ecsSave").click();
 });
 $("upRestore").onclick = async function () {
   var ok = await confirmDialog(
@@ -1436,6 +1481,7 @@ async function pollStats() {
 }
 async function pollUps() {
   try { renderUps(await getJSON("/api/upstreams")); } catch (e) {}
+  loadEcs();
 }
 async function pollRest() {
   try {

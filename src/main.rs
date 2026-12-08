@@ -258,6 +258,8 @@ async fn run(cfg_path: PathBuf) {
         rules::learn_ttl_days()
     );
 
+    // WebUI 保存的 ECS 覆盖在 `Engine::new` 里加载：单独存 `state/ecs.txt`，
+    // 因为 `install.sh` 每次都会用仓库里的 config.toml 覆盖 `$DST/config/`。
     let engine = Engine::new(cfg.clone(), store, learned, learner, cfg.switches.clone());
 
     match engine.cache.load(Path::new(&cfg.cache.dump_file)) {

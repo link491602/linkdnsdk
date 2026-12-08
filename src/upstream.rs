@@ -472,6 +472,12 @@ impl Group {
         self.concurrent
     }
 
+    /// The ECS this group stamps on every query (`None` = no ECS option at all).
+    /// All members of a group share one value, so the first one speaks for all.
+    pub fn ecs(&self) -> Option<IpAddr> {
+        self.members.first().and_then(|m| m.ecs)
+    }
+
     pub async fn query(&self, req: &Message) -> Result<(Message, String), String> {
         // A member that answered `SERVFAIL` is kept here so the caller still gets
         // *something* when nobody has a real answer, but it never ends the race
@@ -633,5 +639,42 @@ mod tests {
             addrs: vec![],
         };
         assert!(Group::from_cfg("domestic", &cfg).is_err());
+    }
+
+    /// The WebUI edits one ECS string per group; every member has to end up with
+    /// it, otherwise `Group::ecs()` would report a value half the race ignores.
+    #[test]
+    fn ecs_applies_to_every_member_and_survives_a_rebuild() {
+        let base = GroupCfg {
+            concurrent: 2,
+            timeout_ms: 3000,
+            socks5: String::new(),
+            ecs: String::new(),
+            addrs: vec!["udp://223.5.5.5".into(), "https://8.8.8.8/dns-query".into()],
+        };
+        let plain = Group::from_cfg("foreign_ecs", &base).unwrap();
+        assert_eq!(plain.ecs(), None);
+
+        let mut with_ecs = base.clone();
+        with_ecs.ecs = "240e:0:0:1::1".into();
+        let g = Group::from_cfg("foreign_ecs", &with_ecs).unwrap();
+        let want: IpAddr = "240e:0:0:1::1".parse().unwrap();
+        assert_eq!(g.ecs(), Some(want));
+        for m in &g.members {
+            assert_eq!(m.ecs, Some(want));
+        }
+
+        // A rebuild driven by the live label list (what `Engine::set_ecs` does)
+        // must keep both the addresses and the new ECS.
+        let mut rebuilt = base.clone();
+        rebuilt.addrs = g.labels();
+        rebuilt.ecs = String::new();
+        let g2 = Group::from_cfg("foreign_ecs", &rebuilt).unwrap();
+        assert_eq!(g2.labels(), g.labels());
+        assert_eq!(g2.ecs(), None);
+
+        // A prefix-length suffix is not an address; `set_ecs` must reject it
+        // before it ever reaches `from_cfg`.
+        assert!("240e::/20".parse::<IpAddr>().is_err());
     }
 }

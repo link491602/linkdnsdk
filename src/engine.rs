@@ -450,9 +450,20 @@ impl Engine {
         let foreign = Group::from_cfg("foreign", &tuned("foreign", &cfg.upstream.foreign))
             .expect("foreign upstream");
         let foreign_ecs = cfg.upstream.foreign_ecs.as_ref().and_then(|base| {
-            let c = tuned("foreign_ecs", base);
+            let mut c = tuned("foreign_ecs", base);
             if c.addrs.is_empty() {
                 return None;
+            }
+            // WebUI-saved ECS wins over `config.toml`: `install.sh` overwrites
+            // the config on every deploy, so the file is the durable copy.
+            let f = std::path::Path::new(&cfg.upstream.override_file).with_file_name("ecs.txt");
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                c.ecs = text.trim().to_string();
+                crate::log_info!(
+                    "ecs from {}: {}",
+                    f.display(),
+                    if c.ecs.is_empty() { "(none)".to_string() } else { c.ecs.clone() }
+                );
             }
             Group::from_cfg("foreign_ecs", &c).ok()
         });
@@ -580,6 +591,73 @@ impl Engine {
         Ok(())
     }
 
+    /// Where the WebUI-saved ECS lives. Deliberately *not* in `config.toml`:
+    /// `install.sh` copies the repo's `config.toml` over `$DST/config/` on every
+    /// deploy, so anything hand-edited there is gone after the next upgrade.
+    pub fn ecs_file(&self) -> std::path::PathBuf {
+        std::path::Path::new(&self.cfg.upstream.override_file).with_file_name("ecs.txt")
+    }
+
+    /// The ECS currently in effect (`""` = no ECS option is added).
+    pub fn ecs(&self) -> String {
+        if let Some(g) = self.foreign_ecs.load_full() {
+            return g.ecs().map(|ip| ip.to_string()).unwrap_or_default();
+        }
+        // Group disabled in `config.toml`: the saved value still exists on disk
+        // and will be applied the moment the group comes back, so show it
+        // instead of an empty box that would look like "nothing is configured".
+        self.ecs_override().unwrap_or_default()
+    }
+
+    /// Change the ECS on the `foreign_ecs` group and persist it.
+    ///
+    /// Only that group is touched: it is the one that needs a Chinese prefix so
+    /// the overseas resolver answers with a CDN edge near the user. `domestic`,
+    /// `foreign` and `fakeip` keep their baseline settings.
+    ///
+    /// The group is rebuilt from scratch, which drops the per-member counters
+    /// and connection pools — acceptable, since this happens when an operator
+    /// types a new prefix, not in any hot path.
+    pub fn set_ecs(&self, ecs: &str) -> Result<(), String> {
+        let ecs = ecs.trim();
+        if !ecs.is_empty() {
+            ecs.parse::<std::net::IpAddr>()
+                .map_err(|_| format!("不是合法的 IPv4 / IPv6 地址: {ecs}"))?;
+        }
+        // Persist first: a failed write must not leave memory holding a value
+        // that the next restart would silently drop.
+        let path = self.ecs_file();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension("txt.tmp");
+        std::fs::write(&tmp, ecs).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+        let Some(cur) = self.foreign_ecs.load_full() else {
+            // `[upstream.foreign_ecs]` is disabled in config.toml — the file is
+            // the only thing that can hold the value.
+            crate::log_info!("ecs -> {ecs:?} (foreign_ecs 未启用，仅写入 {} )", path.display());
+            return Ok(());
+        };
+        let mut c = self
+            .base_group_cfg("foreign_ecs")
+            .ok_or_else(|| "上游组 foreign_ecs 未在 config.toml 中定义".to_string())?;
+        c.addrs = cur.labels();
+        c.ecs = ecs.to_string();
+        let g = Arc::new(Group::from_cfg("foreign_ecs", &c)?);
+        self.foreign_ecs.store(Some(g));
+        crate::log_info!("ecs -> {ecs:?} (foreign_ecs 已按 {} 个上游重建)", c.addrs.len());
+        Ok(())
+    }
+
+    /// The ECS saved by the WebUI, if any (`None` = no override file).
+    fn ecs_override(&self) -> Option<String> {
+        std::fs::read_to_string(self.ecs_file())
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
     /// Drop all overrides and rebuild the groups from `config.toml`.
     pub fn clear_overrides(&self) -> Result<(), String> {
         // Build everything from the baseline before touching either the file or
@@ -603,6 +681,13 @@ impl Engine {
         }
         for (name, g) in built {
             self.publish_group(name, g)?;
+        }
+        // "Restore" means restoring the *address list*. The ECS is a separate,
+        // deliberately persisted setting — wiping it here would silently start
+        // sending queries without a prefix again. `build_group` only knows the
+        // `config.toml` baseline, so re-apply the saved value on top.
+        if let Some(ecs) = self.ecs_override() {
+            self.set_ecs(&ecs)?;
         }
         crate::log_info!("upstream overrides cleared, config.toml baseline restored");
         Ok(())

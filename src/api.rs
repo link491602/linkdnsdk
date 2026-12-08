@@ -270,6 +270,28 @@ async fn route(
             }
         }
         ("GET", "/api/upstreams") => ("200 OK", "application/json", upstreams_json(engine)),
+        // ECS of the `foreign_ecs` group. Lives in `state/ecs.txt` rather than
+        // `config.toml` so a redeploy (`install.sh` overwrites the config) keeps
+        // whatever the operator typed here.
+        ("GET", "/api/ecs") => (
+            "200 OK",
+            "application/json",
+            json!({"ecs": engine.ecs(), "file": engine.ecs_file().display().to_string()})
+                .to_string()
+                .into_bytes(),
+        ),
+        ("POST", "/api/ecs") => match set_ecs(engine, body) {
+            Ok(()) => (
+                "200 OK",
+                "application/json",
+                json!({"ecs": engine.ecs()}).to_string().into_bytes(),
+            ),
+            Err(e) => (
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e}).to_string().into_bytes(),
+            ),
+        },
         ("POST", "/api/upstreams") => match edit_upstreams(engine, body) {
             Ok(()) => ("200 OK", "application/json", upstreams_json(engine)),
             Err(e) => (
@@ -1086,6 +1108,20 @@ fn edit_upstreams(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
         other => return Err(format!("未知操作: {other}")),
     }
     engine.set_group_addrs(group, addrs)
+}
+
+/// `POST /api/ecs` — accepts `{"ecs":"240e::/20"}` or a bare text body.
+///
+/// The value is the *address* placed in the EDNS option; the prefix length is
+/// fixed at /24 (v4) or /56 (v6) by `dnsmsg::add_ecs`. An empty string is legal
+/// and means "send plain queries, no ECS option".
+fn set_ecs(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
+    let value = match serde_json::from_slice::<Value>(body) {
+        Ok(v) => v.get("ecs").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        // Not JSON: treat the raw body as the value.
+        Err(_) => String::from_utf8_lossy(body).to_string(),
+    };
+    engine.set_ecs(&value)
 }
 
 #[cfg(test)]
