@@ -18,11 +18,26 @@ use crate::upstream::{Group, Overrides};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+tokio::task_local! {
+    /// Marks the task as a background stale-refresh.
+    ///
+    /// A revalidation reuses the exact same lookup path as a client query, but
+    /// it is not one: it must not move the dashboard counters, write an audit
+    /// row, or touch the learned lists a second time. A task-local flag keeps
+    /// that distinction without threading a `bool` through every function.
+    static BG_REFRESH: ();
+}
+
+/// Are we inside a background refresh task?
+fn is_bg() -> bool {
+    BG_REFRESH.try_with(|_| ()).is_ok()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
@@ -152,6 +167,37 @@ fn route_v6(marks: u32) -> (Route, u8) {
     }
 }
 
+/// Which side a non-`A`/`AAAA` query belongs to, and the mark to show for it.
+///
+/// There is no FakeIP for these types, so every mark that `route_v4` would have
+/// sent to the FakeIP upstream collapses to the `foreign` group — FakeIP only
+/// ever answered A/AAAA, and a `TXT` for a blocked-domain name still has to come
+/// from somewhere real. The priority order is `route_v4`'s, so a name cannot be
+/// "foreign" for `A` and "domestic" for `MX`.
+fn other_side(marks: u32) -> (bool, u8) {
+    if has(marks, MARK_REALIP) {
+        (false, MARK_REALIP)
+    } else if has(marks, MARK_GREY) {
+        (false, MARK_GREY)
+    } else if has(marks, MARK_WHITE) {
+        (true, MARK_WHITE)
+    } else if has(marks, MARK_CUSNOCN) {
+        (false, MARK_CUSNOCN)
+    } else if has(marks, MARK_CUSCN) {
+        (true, MARK_CUSCN)
+    } else if has(marks, MARK_GEOSITE_NOCN) {
+        (false, MARK_GEOSITE_NOCN)
+    } else if has(marks, MARK_GEOSITE_CN) {
+        (true, MARK_GEOSITE_CN)
+    } else if has(marks, MARK_LEARNED_FAKEIP) {
+        (false, MARK_LEARNED_FAKEIP)
+    } else if has(marks, MARK_LEARNED_REALIP) {
+        (true, MARK_LEARNED_REALIP)
+    } else {
+        (false, 0)
+    }
+}
+
 struct Outcome {
     msg: Message,
     action: &'static str,
@@ -169,6 +215,18 @@ impl Outcome {
     }
     fn fakeip(msg: Message, upstream: impl Into<String>) -> Self {
         Self { msg, action: "代理", upstream: upstream.into(), fakeip: true, cacheable: true }
+    }
+    /// The upstream answered, but with an error code. Hand it back to the client
+    /// as-is — it is a truthful "I could not resolve this" — while making sure
+    /// nothing remembers it.
+    fn bad_rcode(msg: Message, upstream: impl Into<String>) -> Self {
+        Self {
+            msg,
+            action: "上游异常",
+            upstream: upstream.into(),
+            fakeip: false,
+            cacheable: false,
+        }
     }
 }
 
@@ -341,6 +399,9 @@ pub struct Engine {
     /// Wall-clock start time (unix seconds), shown next to uptime in the UI.
     pub started_wall: u64,
     pub top: Mutex<HashMap<String, u64>>,
+    /// Keys with a stale-refresh already in flight. Without this, N concurrent
+    /// queries for the same expired name spawn N refreshes at once.
+    refreshing: Mutex<HashSet<Key>>,
 }
 
 struct Ctx {
@@ -348,6 +409,19 @@ struct Ctx {
     qtype: RecordType,
     tags: String,
     t0: Instant,
+}
+
+/// Releases the single-flight slot for a key, however the refresh ends.
+struct RefreshSlot {
+    engine: Arc<Engine>,
+    key: Key,
+}
+
+impl Drop for RefreshSlot {
+    fn drop(&mut self) {
+        let mut set = self.engine.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.key);
+    }
 }
 
 impl Engine {
@@ -387,6 +461,7 @@ impl Engine {
             slow: SlowLog::new(SLOW_CAP, SLOW_MS),
             stats: Stats::default(),
             top: Mutex::new(HashMap::new()),
+            refreshing: Mutex::new(HashSet::new()),
             started: Instant::now(),
             started_wall: now_secs(),
             cfg,
@@ -439,49 +514,81 @@ impl Engine {
         }
     }
 
-    /// Swap in a new member list for one group. `addrs` must already be valid specs.
-    fn apply_group_addrs(&self, name: &str, addrs: &[String]) -> Result<(), String> {
+    /// Build a group without publishing it, so a bad address list is rejected
+    /// before anything is stored in memory or written to disk.
+    fn build_group(&self, name: &str, addrs: &[String]) -> Result<Option<Arc<Group>>, String> {
         let mut c = self
             .base_group_cfg(name)
             .ok_or_else(|| format!("上游组 {name} 未在 config.toml 中定义"))?;
         if addrs.is_empty() {
             if name == "foreign_ecs" {
-                self.foreign_ecs.store(None);
-                return Ok(());
+                return Ok(None);
             }
             return Err(format!("{name} 至少需要保留一个上游"));
         }
         c.addrs = addrs.to_vec();
-        let g = Arc::new(Group::from_cfg(name, &c)?);
-        match name {
-            "domestic" => self.domestic.store(g),
-            "foreign" => self.foreign.store(g),
-            "fakeip" => self.fakeip.store(g),
-            "foreign_ecs" => self.foreign_ecs.store(Some(g)),
+        Ok(Some(Arc::new(Group::from_cfg(name, &c)?)))
+    }
+
+    fn publish_group(&self, name: &str, g: Option<Arc<Group>>) -> Result<(), String> {
+        match (name, g) {
+            ("domestic", Some(g)) => self.domestic.store(g),
+            ("foreign", Some(g)) => self.foreign.store(g),
+            ("fakeip", Some(g)) => self.fakeip.store(g),
+            ("foreign_ecs", g) => self.foreign_ecs.store(g),
             _ => return Err(format!("未知上游组: {name}")),
         }
         Ok(())
     }
 
     /// Apply a new member list and persist it to the override file.
+    ///
+    /// Order matters: validate → persist → publish. Persisting first means a
+    /// failed write leaves the running groups untouched, instead of a memory
+    /// state that the next restart would silently revert.
     pub fn set_group_addrs(&self, name: &str, addrs: Vec<String>) -> Result<(), String> {
-        self.apply_group_addrs(name, &addrs)?;
-        let mut ov = self
-            .up_overrides
-            .lock()
-            .map_err(|_| "upstream override lock poisoned".to_string())?;
-        if addrs.is_empty() {
-            ov.groups.remove(name);
-        } else {
-            ov.groups.insert(name.to_string(), addrs.clone());
+        let g = self.build_group(name, &addrs)?;
+        {
+            let mut ov = self
+                .up_overrides
+                .lock()
+                .map_err(|_| "upstream override lock poisoned".to_string())?;
+            let prev = if addrs.is_empty() {
+                ov.groups.remove(name)
+            } else {
+                ov.groups.insert(name.to_string(), addrs.clone())
+            };
+            if let Err(e) = ov.save(std::path::Path::new(&self.cfg.upstream.override_file)) {
+                // Keep memory and disk in step when the write fails.
+                match prev {
+                    Some(v) => {
+                        ov.groups.insert(name.to_string(), v);
+                    }
+                    None => {
+                        ov.groups.remove(name);
+                    }
+                }
+                return Err(e);
+            }
         }
-        ov.save(std::path::Path::new(&self.cfg.upstream.override_file))?;
+        self.publish_group(name, g)?;
         crate::log_info!("upstream group {name} -> {addrs:?}");
         Ok(())
     }
 
     /// Drop all overrides and rebuild the groups from `config.toml`.
     pub fn clear_overrides(&self) -> Result<(), String> {
+        // Build everything from the baseline before touching either the file or
+        // the live groups, so a broken baseline cannot leave a half-applied
+        // state behind.
+        let mut built: Vec<(&str, Option<Arc<Group>>)> = Vec::new();
+        for name in ["domestic", "foreign", "fakeip"] {
+            let addrs = self.base_group_cfg(name).map(|c| c.addrs).unwrap_or_default();
+            built.push((name, self.build_group(name, &addrs)?));
+        }
+        if let Some(c) = self.base_group_cfg("foreign_ecs") {
+            built.push(("foreign_ecs", self.build_group("foreign_ecs", &c.addrs)?));
+        }
         {
             let mut ov = self
                 .up_overrides
@@ -490,12 +597,8 @@ impl Engine {
             ov.groups.clear();
             ov.save(std::path::Path::new(&self.cfg.upstream.override_file))?;
         }
-        for name in ["domestic", "foreign", "fakeip"] {
-            let addrs = self.base_group_cfg(name).map(|c| c.addrs).unwrap_or_default();
-            self.apply_group_addrs(name, &addrs)?;
-        }
-        if let Some(c) = self.base_group_cfg("foreign_ecs") {
-            self.apply_group_addrs("foreign_ecs", &c.addrs)?;
+        for (name, g) in built {
+            self.publish_group(name, g)?;
         }
         crate::log_info!("upstream overrides cleared, config.toml baseline restored");
         Ok(())
@@ -504,6 +607,21 @@ impl Engine {
     fn bump_top(&self, name: &str) {
         let mut m = self.top.lock().unwrap_or_else(|e| e.into_inner());
         top_insert(&mut m, name);
+    }
+
+    /// Bump a dashboard counter — unless this task is a background revalidation.
+    fn stat(&self, pick: fn(&Stats) -> &AtomicU64) {
+        if !is_bg() {
+            pick(&self.stats).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Add to a learned list — unless this task is a background revalidation,
+    /// which would only re-write what the foreground query already wrote.
+    fn learn(&self, kind: Kind, name: &str) {
+        if !is_bg() {
+            self.learner.record(kind, name);
+        }
     }
 
     pub fn top_domains(&self, limit: usize) -> Vec<(String, u64)> {
@@ -551,6 +669,13 @@ impl Engine {
             let ctx = Ctx { name, qtype, tags: "节点解析".into(), t0 };
             if sw.cache {
                 if let Some(hit) = self.cache.get(&key) {
+                    // Node lookups are how sing-box resolves its own outbound
+                    // servers. Their TTL is often 60 s (DDNS/CDN), so a stale hit
+                    // with no refresh pins the node to a dead IP for the whole
+                    // 3-day lazy window.
+                    if hit.stale {
+                        self.spawn_refresh(key.clone(), req.clone(), entry, 0, sw.clone());
+                    }
                     return self.serve_hit(&req, hit, &ctx, 0);
                 }
             }
@@ -566,6 +691,9 @@ impl Engine {
             let ctx = Ctx { name, qtype, tags: "强制国外".into(), t0 };
             if sw.cache {
                 if let Some(hit) = self.cache.get(&key) {
+                    if hit.stale {
+                        self.spawn_refresh(key.clone(), req.clone(), entry, 0, sw.clone());
+                    }
                     return self.serve_hit(&req, hit, &ctx, 0);
                 }
             }
@@ -580,6 +708,9 @@ impl Engine {
             let ctx = Ctx { name, qtype, tags: "强制国外(ECS)".into(), t0 };
             if sw.cache {
                 if let Some(hit) = self.cache.get(&key) {
+                    if hit.stale {
+                        self.spawn_refresh(key.clone(), req.clone(), entry, 0, sw.clone());
+                    }
                     return self.serve_hit(&req, hit, &ctx, 0);
                 }
             }
@@ -632,27 +763,7 @@ impl Engine {
         if sw.cache {
             if let Some(hit) = self.cache.get(&key) {
                 if hit.stale {
-                    let me = self.clone();
-                    let r = req.clone();
-                    let k = key.clone();
-                    let sw2 = sw.clone();
-                    tokio::spawn(async move {
-                        let name = dnsmsg::first_question(&r)
-                            .map(|(n, _)| dnsmsg::normalize(&n))
-                            .unwrap_or_default();
-                        let marks = {
-                            let rules = me.rules.load_full();
-                            rules.marks(&name, &me.learned)
-                        };
-                        let (out, _) =
-                            me.dispatch(&r, &name, marks, &sw2).await;
-                        if out.cacheable {
-                            let ttl = dnsmsg::min_ttl(&out.msg).max(1);
-                            if let Ok(w) = dnsmsg::encode(&out.msg) {
-                                me.cache.insert(k, w, ttl, out.fakeip, &out.upstream);
-                            }
-                        }
-                    });
+                    self.spawn_refresh(key.clone(), req.clone(), entry, marks, sw.clone());
                 }
                 let (_, driving) = match qtype {
                     RecordType::A => route_v4(marks),
@@ -680,6 +791,69 @@ impl Engine {
         rules.hosts.get(name).cloned()
     }
 
+    /// Revalidate an expired cache entry in the background.
+    ///
+    /// Single-flight: only one task per key is allowed in flight, so a burst of
+    /// queries for the same expired name triggers one upstream lookup instead of
+    /// one per query. The task runs under `BG_REFRESH`, so it does not move the
+    /// dashboard counters, write an audit row, or re-learn the route.
+    fn spawn_refresh(
+        self: &Arc<Self>,
+        key: Key,
+        req: Message,
+        entry: Entry,
+        marks: u32,
+        sw: Arc<Switches>,
+    ) {
+        {
+            let mut set = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.insert(key.clone()) {
+                return;
+            }
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let slot = RefreshSlot { engine: me.clone(), key: key.clone() };
+            BG_REFRESH
+                .scope((), async {
+                    let name = dnsmsg::first_question(&req)
+                        .map(|(n, _)| dnsmsg::normalize(&n))
+                        .unwrap_or_default();
+                    let out = me.refresh_for(&req, entry, &name, marks, &sw).await;
+                    // Same rule as `finish`: never cache an error response.
+                    if out.cacheable && dnsmsg::usable(&out.msg) {
+                        let ttl = dnsmsg::cache_ttl(&out.msg);
+                        if let Ok(w) = dnsmsg::encode(&out.msg) {
+                            me.cache.insert(key, w, ttl, out.fakeip, &out.upstream);
+                        }
+                    }
+                })
+                .await;
+            drop(slot);
+        });
+    }
+
+    /// The lookup a given listener would perform, reused by the refresher.
+    async fn refresh_for(
+        self: &Arc<Self>,
+        req: &Message,
+        entry: Entry,
+        name: &str,
+        marks: u32,
+        sw: &Switches,
+    ) -> Outcome {
+        let qtype = match dnsmsg::first_question(req) {
+            Some((_, t)) => t,
+            None => return Outcome::blocked(dnsmsg::servfail(req), "错误"),
+        };
+        match entry {
+            Entry::Node => self.local_lookup(req, name, qtype, false).await,
+            Entry::Foreign => self.foreign_lookup(req, qtype).await,
+            Entry::ForeignEcs => self.foreign_ecs_lookup(req, qtype).await,
+            Entry::Main => self.dispatch(req, name, marks, sw).await.0,
+        }
+    }
+
     async fn dispatch(
         self: &Arc<Self>,
         req: &Message,
@@ -693,7 +867,7 @@ impl Engine {
         };
         match qtype {
             RecordType::A => self.path_v4(req, name, marks, sw).await,
-            RecordType::AAAA => self.path_v6(req, name, marks).await,
+            RecordType::AAAA => self.path_v6(req, name, marks, sw).await,
             _ => self.path_other(req, name, marks).await,
         }
     }
@@ -764,15 +938,23 @@ impl Engine {
             }
         }
 
+        // A `SERVFAIL`/`REFUSED` carries no address either, but it means "ask
+        // again later", not "this name has no IPv4". Learning it would make
+        // `block_invalid` answer `A` locally for the next 7 days.
+        if !dnsmsg::usable(&resp) {
+            self.stat(|s| &s.errors);
+            return Outcome::bad_rcode(resp, label);
+        }
+
         let addrs = dnsmsg::a_records(&resp);
         if addrs.is_empty() {
             // Legacy `forward_1.yaml` writes the name into `nov4rule.txt` whenever an
             // A response carries no IPv4 address (`!resp_ip 0.0.0.0/0`), so that the
             // next query can be answered locally with an empty NOERROR. Note this is
-            // only reached on a *successful* upstream answer — a timeout returns
-            // through `upstream_fail` above and is never learned.
-            self.learner.record(Kind::Nov4, name);
-            self.stats.noanswer.fetch_add(1, Ordering::Relaxed);
+            // only reached on a *usable* upstream answer — a timeout returns through
+            // `upstream_fail` above and is never learned.
+            self.learn(Kind::Nov4, name);
+            self.stat(|s| &s.noanswer);
             return Outcome::new(resp, "无应答", label);
         }
 
@@ -785,12 +967,12 @@ impl Engine {
         };
 
         if direct || cn {
-            self.learner.record(Kind::Realip, name);
-            self.stats.realip.fetch_add(1, Ordering::Relaxed);
+            self.learn(Kind::Realip, name);
+            self.stat(|s| &s.realip);
             return Outcome::new(resp, "直连", label);
         }
 
-        self.learner.record(Kind::Fakeip, name);
+        self.learn(Kind::Fakeip, name);
         self.fakeip_lookup(req, name, qt).await
     }
 
@@ -799,6 +981,7 @@ impl Engine {
         req: &Message,
         name: &str,
         marks: u32,
+        sw: &Switches,
     ) -> (Outcome, u8) {
         let qt = RecordType::AAAA;
         let (route, mark) = route_v6(marks);
@@ -809,7 +992,7 @@ impl Engine {
             Route::Local => self.local_lookup(req, name, qt, false).await,
             Route::LocalNov6 => self.local_with_nov6(req, name, qt).await,
             Route::Empty => Outcome::blocked(dnsmsg::nodata(req), "特殊域名"),
-            Route::Classify => self.classify_unknown_v6(req, name, qt).await,
+            Route::Classify => self.classify_unknown_v6(req, name, qt, sw).await,
         };
         (out, mark)
     }
@@ -819,17 +1002,53 @@ impl Engine {
         req: &Message,
         name: &str,
         qt: RecordType,
+        sw: &Switches,
     ) -> Outcome {
-        let (mut resp, label) = match self.domestic.load_full().query(req).await {
-            Ok(v) => v,
-            Err(e) => return self.upstream_fail(req, e),
+        // Same rule as the v4 path: in safe mode the name is handed to the
+        // ECS-carrying foreign resolver first. macOS asks A and AAAA in
+        // parallel for every name, so a v6 path that always went straight to
+        // the ISP resolver leaked the whole browsing history on `AAAA` alone.
+        let (mut resp, label) = if sw.leak_mode {
+            match self.domestic.load_full().query(req).await {
+                Ok(v) => v,
+                Err(e) => return self.upstream_fail(req, e),
+            }
+        } else {
+            match self.foreign_ecs.load_full() {
+                Some(g) => match g.query(req).await {
+                    Ok(v) => v,
+                    Err(e) => return self.upstream_fail(req, e),
+                },
+                None => match self.domestic.load_full().query(req).await {
+                    Ok(v) => v,
+                    Err(e) => return self.upstream_fail(req, e),
+                },
+            }
         };
+        let mut label = label;
         dnsmsg::strip_cname(&mut resp, qt);
+
+        if dnsmsg::aaaa_records(&resp).is_empty() && !sw.leak_mode {
+            let g = self.domestic.load_full();
+            if let Ok((second, l2)) = g.query(req).await {
+                let mut s = second;
+                dnsmsg::strip_cname(&mut s, qt);
+                if !dnsmsg::aaaa_records(&s).is_empty() {
+                    resp = s;
+                    label = l2;
+                }
+            }
+        }
+
+        if !dnsmsg::usable(&resp) {
+            self.stat(|s| &s.errors);
+            return Outcome::bad_rcode(resp, label);
+        }
 
         let addrs = dnsmsg::aaaa_records(&resp);
         if addrs.is_empty() {
-            self.learner.record(Kind::Nov6, name);
-            self.stats.noanswer.fetch_add(1, Ordering::Relaxed);
+            self.learn(Kind::Nov6, name);
+            self.stat(|s| &s.noanswer);
             // `process_v6.yaml` ends the out-of-list path with `reject 0`, i.e. the
             // upstream rcode is overwritten with NOERROR even when the authority
             // answered NXDOMAIN. So AAAA for a v4-only name is "empty", not "not found".
@@ -845,11 +1064,11 @@ impl Engine {
         };
 
         if direct || cn {
-            self.learner.record(Kind::Realip, name);
-            self.stats.realip.fetch_add(1, Ordering::Relaxed);
+            self.learn(Kind::Realip, name);
+            self.stat(|s| &s.realip);
             return Outcome::new(resp, "直连", label);
         }
-        self.learner.record(Kind::Fakeip, name);
+        self.learn(Kind::Fakeip, name);
         self.fakeip_lookup(req, name, qt).await
     }
 
@@ -863,10 +1082,14 @@ impl Engine {
             Some((_, t)) => t,
             None => return (Outcome::blocked(dnsmsg::servfail(req), "错误"), 0),
         };
-        if has(marks, MARK_GEOSITE_CN) {
-            (self.local_lookup(req, name, qt, false).await, MARK_GEOSITE_CN)
+        // Non-`A`/`AAAA` queries used to look at `geosite_cn` alone, so a
+        // whitelisted or `cuscn` domain still had its MX/TXT/SRV sent to
+        // 1.1.1.1, and a `greylist` domain in `geosite_cn` still went to the ISP.
+        let (domestic, mark) = other_side(marks);
+        if domestic {
+            (self.local_lookup(req, name, qt, false).await, mark)
         } else {
-            (self.foreign_lookup(req, qt).await, 0)
+            (self.foreign_lookup(req, qt).await, mark)
         }
     }
 
@@ -880,10 +1103,14 @@ impl Engine {
         match self.domestic.load_full().query(req).await {
             Ok((mut resp, label)) => {
                 dnsmsg::strip_cname(&mut resp, qt);
-                if learn {
-                    self.learner.record(Kind::Realip, name);
+                if !dnsmsg::usable(&resp) {
+                    self.stat(|s| &s.errors);
+                    return Outcome::bad_rcode(resp, label);
                 }
-                self.stats.realip.fetch_add(1, Ordering::Relaxed);
+                if learn {
+                    self.learn(Kind::Realip, name);
+                }
+                self.stat(|s| &s.realip);
                 Outcome::new(resp, "直连", label)
             }
             Err(e) => self.upstream_fail(req, e),
@@ -899,12 +1126,16 @@ impl Engine {
         match self.domestic.load_full().query(req).await {
             Ok((mut resp, label)) => {
                 dnsmsg::strip_cname(&mut resp, qt);
-                self.learner.record(Kind::Realip, name);
+                if !dnsmsg::usable(&resp) {
+                    self.stat(|s| &s.errors);
+                    return Outcome::bad_rcode(resp, label);
+                }
+                self.learn(Kind::Realip, name);
                 if dnsmsg::aaaa_records(&resp).is_empty() {
-                    self.learner.record(Kind::Nov6, name);
-                    self.stats.noanswer.fetch_add(1, Ordering::Relaxed);
+                    self.learn(Kind::Nov6, name);
+                    self.stat(|s| &s.noanswer);
                 } else {
-                    self.stats.realip.fetch_add(1, Ordering::Relaxed);
+                    self.stat(|s| &s.realip);
                 }
                 Outcome::new(resp, "直连", label)
             }
@@ -916,7 +1147,11 @@ impl Engine {
         match self.foreign.load_full().query(req).await {
             Ok((mut resp, label)) => {
                 dnsmsg::strip_cname(&mut resp, qt);
-                self.stats.realip_proxy.fetch_add(1, Ordering::Relaxed);
+                if !dnsmsg::usable(&resp) {
+                    self.stat(|s| &s.errors);
+                    return Outcome::bad_rcode(resp, label);
+                }
+                self.stat(|s| &s.realip_proxy);
                 // This path goes through the socks5 upstream, so the answer is a
                 // real address fetched *via the proxy* — not a FakeIP, and not a
                 // direct connection. Labelling it plain "直连" was misleading.
@@ -938,7 +1173,11 @@ impl Engine {
         match g.query(req).await {
             Ok((mut resp, label)) => {
                 dnsmsg::strip_cname(&mut resp, qt);
-                self.stats.realip_proxy.fetch_add(1, Ordering::Relaxed);
+                if !dnsmsg::usable(&resp) {
+                    self.stat(|s| &s.errors);
+                    return Outcome::bad_rcode(resp, label);
+                }
+                self.stat(|s| &s.realip_proxy);
                 Outcome::new(resp, "代理(真实IP·ECS)", label)
             }
             Err(e) => self.upstream_fail(req, e),
@@ -948,9 +1187,13 @@ impl Engine {
     async fn fakeip_lookup(self: &Arc<Self>, req: &Message, name: &str, _qt: RecordType) -> Outcome {
         match self.fakeip.load_full().query(req).await {
             Ok((mut resp, label)) => {
+                if !dnsmsg::usable(&resp) {
+                    self.stat(|s| &s.errors);
+                    return Outcome::bad_rcode(resp, label);
+                }
                 dnsmsg::set_ttl_all(&mut resp, 5);
-                self.learner.record(Kind::Fakeip, name);
-                self.stats.fakeip.fetch_add(1, Ordering::Relaxed);
+                self.learn(Kind::Fakeip, name);
+                self.stat(|s| &s.fakeip);
                 Outcome::fakeip(resp, label)
             }
             Err(e) => self.upstream_fail(req, e),
@@ -958,14 +1201,23 @@ impl Engine {
     }
 
     fn upstream_fail(&self, req: &Message, err: String) -> Outcome {
-        self.stats.errors.fetch_add(1, Ordering::Relaxed);
-        crate::log_warn!("upstream failed: {err}");
+        self.stat(|s| &s.errors);
+        // A refresh that fails is routine (the network came back before the
+        // record did); logging it would turn one dead upstream into a flood.
+        if !is_bg() {
+            crate::log_warn!("upstream failed: {err}");
+        }
         Outcome::blocked(dnsmsg::servfail(req), "上游失败")
     }
 
     /// Single write path for the audit log: every entry also gets a chance to
     /// land in the slow list, so the two views can never disagree.
     fn record(&self, e: LogEntry) {
+        // A background revalidation is not a client query; giving it a row would
+        // double-count every stale hit in the log and in the slow list.
+        if is_bg() {
+            return;
+        }
         self.slow.push(&e);
         self.logs.push(e);
     }
@@ -978,6 +1230,11 @@ impl Engine {
         msg.set_id(req.id());
         if hit.stale {
             dnsmsg::set_ttl_all(&mut msg, 5);
+        } else {
+            // Count down from what is actually left. The client caches whatever
+            // TTL it is handed, so replaying the original one on every hit
+            // silently doubles the effective lifetime of every record.
+            dnsmsg::set_ttl_all(&mut msg, hit.ttl_left.max(1));
         }
         self.stats.cache_hit.fetch_add(1, Ordering::Relaxed);
         let ms = ctx.t0.elapsed().as_millis() as u64;
@@ -1024,8 +1281,10 @@ impl Engine {
         let mut msg = out.msg;
         msg.set_id(req.id());
         if let Some(key) = cache_key {
-            if out.cacheable {
-                let ttl = dnsmsg::min_ttl(&msg).max(1);
+            // Never store an error response: one 5 ms `SERVFAIL` would otherwise
+            // sit in the cache for the whole lazy window and keep being served.
+            if out.cacheable && dnsmsg::usable(&msg) {
+                let ttl = dnsmsg::cache_ttl(&msg);
                 if let Ok(wire) = dnsmsg::encode(&msg) {
                     self.cache.insert(key, wire, ttl, out.fakeip, &out.upstream);
                 }
@@ -1170,9 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn hot_domains_stop_growing_at_the_cap() {
-        let mut m = HashMap::new();
-        // Fill past the cap with names seen exactly once (the CDN case).
+    fn hot_domains_stop_growing_at_the_cap() {        let mut m = HashMap::new();        // Fill past the cap with names seen exactly once (the CDN case).
         for i in 0..(TOP_CAP + 500) {
             top_insert(&mut m, &format!("n{i}.example"));
         }
@@ -1191,5 +1448,30 @@ mod tests {
         let hot = m.get("hot.example").copied().unwrap_or(0);
         assert!(hot > 10, "hot name dropped to {hot}");
         assert!(hot > m.get("n0.example").copied().unwrap_or(0));
+    }
+
+    /// A non-`A`/`AAAA` query must land on the same side its `A` query would.
+    /// Before this, `path_other` only looked at `geosite_cn`, so a whitelisted
+    /// or `cuscn` name still had its MX/TXT/SRV sent to 1.1.1.1.
+    #[test]
+    fn non_address_queries_follow_the_same_priority_as_a_queries() {
+        let m = |mark: u8| 1u32 << mark;
+        // Domestic side.
+        assert_eq!(other_side(m(MARK_WHITE)), (true, MARK_WHITE));
+        assert_eq!(other_side(m(MARK_CUSCN)), (true, MARK_CUSCN));
+        assert_eq!(other_side(m(MARK_GEOSITE_CN)), (true, MARK_GEOSITE_CN));
+        assert_eq!(other_side(m(MARK_LEARNED_REALIP)), (true, MARK_LEARNED_REALIP));
+        // Foreign side.
+        assert_eq!(other_side(m(MARK_GREY)), (false, MARK_GREY));
+        assert_eq!(other_side(m(MARK_CUSNOCN)), (false, MARK_CUSNOCN));
+        assert_eq!(other_side(m(MARK_GEOSITE_NOCN)), (false, MARK_GEOSITE_NOCN));
+        assert_eq!(other_side(m(MARK_LEARNED_FAKEIP)), (false, MARK_LEARNED_FAKEIP));
+        // `realiplist` outranks a geosite hit, exactly as in `route_v4`.
+        assert_eq!(
+            other_side(m(MARK_REALIP) | m(MARK_GEOSITE_CN)),
+            (false, MARK_REALIP)
+        );
+        // Nothing matched: foreign, with no mark to show.
+        assert_eq!(other_side(0), (false, 0));
     }
 }

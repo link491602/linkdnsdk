@@ -177,11 +177,20 @@ async fn route(
             Ok((store, report)) => {
                 let n = store.stats.len();
                 engine.rules.store(Arc::new(store));
-                crate::log_info!("rules reloaded: {n} sets in {}ms", report.elapsed_ms);
+                // Answers already in the cache were produced by the old rules.
+                // Without this, an edited whitelist/greylist keeps being ignored
+                // for the remaining TTL plus the whole 3-day lazy window.
+                let flushed = engine.cache.flush();
+                crate::log_info!(
+                    "rules reloaded: {n} sets in {}ms, {flushed} cache entries dropped",
+                    report.elapsed_ms
+                );
                 (
                     "200 OK",
                     "application/json",
-                    json!({"reloaded": n, "elapsed_ms": report.elapsed_ms}).to_string().into_bytes(),
+                    json!({"reloaded": n, "elapsed_ms": report.elapsed_ms, "flushed": flushed})
+                        .to_string()
+                        .into_bytes(),
                 )
             }
             Err(e) => (
@@ -199,10 +208,29 @@ async fn route(
             let n = engine.cache.flush();
             ("200 OK", "application/json", json!({"flushed": n}).to_string().into_bytes())
         }
-        ("POST", "/api/cache/save") => match engine.cache.dump(std::path::Path::new(&engine.cfg.cache.dump_file)) {
-            Ok(n) => ("200 OK", "application/json", json!({"saved": n}).to_string().into_bytes()),
-            Err(e) => ("500 Internal Server Error", "application/json", json!({"error": e}).to_string().into_bytes()),
-        },
+        ("POST", "/api/cache/save") => {
+            let e = engine.clone();
+            let p = std::path::PathBuf::from(&engine.cfg.cache.dump_file);
+            // Blocking file I/O off the runtime: a 100k-entry dump would
+            // otherwise stall DNS for every listener while the panel waits.
+            match tokio::task::spawn_blocking(move || e.cache.dump(&p)).await {
+                Ok(Ok(n)) => (
+                    "200 OK",
+                    "application/json",
+                    json!({"saved": n}).to_string().into_bytes(),
+                ),
+                Ok(Err(e)) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    json!({"error": e}).to_string().into_bytes(),
+                ),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    json!({"error": format!("dump task: {e}")}).to_string().into_bytes(),
+                ),
+            }
+        }
         ("GET", "/api/upstreams") => ("200 OK", "application/json", upstreams_json(engine)),
         ("POST", "/api/upstreams") => match edit_upstreams(engine, body) {
             Ok(()) => ("200 OK", "application/json", upstreams_json(engine)),

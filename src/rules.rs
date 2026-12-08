@@ -469,7 +469,7 @@ impl Builder {
 /// AdGuard rule parsing, mirroring `plugin/executable/adguard` byte for byte:
 /// only `||domain^`, `@@||domain^`, `/regex/` and bare `domain.tld` survive;
 /// every other AdGuard syntax (`$modifiers`, cosmetic rules, paths) is dropped.
-fn parse_adguard_line(line: &str, mark: u8, out: &mut Builder, allow: &mut Vec<String>) -> bool {
+fn parse_adguard_line(line: &str, mark: u8, out: &mut Builder) -> bool {
     let line = line.trim();
     if line.is_empty() || line.starts_with('!') || line.starts_with('#') {
         return false;
@@ -485,15 +485,15 @@ fn parse_adguard_line(line: &str, mark: u8, out: &mut Builder, allow: &mut Vec<S
         return false;
     }
 
-    let body = if let Some(rest) = line.strip_prefix("@@||") {
-        match rest.strip_suffix('^') {
-            Some(d) if is_adguard_domain(d) => {
-                allow.push(d.to_string());
-                return false;
-            }
-            _ => return false,
-        }
-    } else if let Some(rest) = line.strip_prefix("||") {
+    // `@@||domain^` is an *exception* rule. The legacy plugin this parser mirrors
+    // only ever builds a block list, so there is nothing to subtract from — and
+    // collecting the name into a `Vec` that nobody reads (which is what this used
+    // to do) is worse than ignoring it: it looks supported and silently is not.
+    if line.starts_with("@@||") {
+        return false;
+    }
+
+    let body = if let Some(rest) = line.strip_prefix("||") {
         match rest.strip_suffix('^') {
             Some(d) if is_adguard_domain(d) => d,
             _ => return false,
@@ -552,7 +552,6 @@ fn load_adguard(b: &mut Builder, dir: &Path, mark: u8) -> usize {
         Err(_) => return 0,
     };
     let mut n = 0;
-    let mut allow: Vec<String> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("rules") {
@@ -570,7 +569,7 @@ fn load_adguard(b: &mut Builder, dir: &Path, mark: u8) -> usize {
             }
         };
         for line in text.lines() {
-            if parse_adguard_line(line, mark, b, &mut allow) {
+            if parse_adguard_line(line, mark, b) {
                 n += 1;
             }
         }
