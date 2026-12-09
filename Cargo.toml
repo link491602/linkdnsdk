@@ -1,6 +1,6 @@
 [package]
 name = "dnsdk"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2021"
 description = "Lightweight DNS splitter for macOS + sing-box (mosdns replacement)"
 license = "MIT"

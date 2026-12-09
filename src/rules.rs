@@ -585,7 +585,17 @@ fn load_adguard(b: &mut Builder, dir: &Path, mark: u8) -> usize {
 }
 
 pub fn load_hosts(map: &mut HashMap<String, Vec<IpAddr>>, path: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        // The list is optional and `txt_hosts` is enabled in the shipped
+        // config, so a machine without the file must still start. Anything
+        // other than "not found" (permissions, bad encoding) is still fatal.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::log_warn!("hosts file missing, skipped: {}", path.display());
+            return Ok(());
+        }
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {

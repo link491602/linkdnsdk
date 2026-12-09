@@ -1099,12 +1099,19 @@ function renderUps(d) {
       var pr = m.probe_ms;
       var prCls = pr == null ? "dim" : !m.probe_ok ? "bad" : pr < 60 ? "ok" : pr < 250 ? "warn" : "bad";
       var prTitle = m.probe_at ? "上次探测 " + ago(m.probe_at) : "尚未探测，点右上角「测试延迟」";
+      // `fail` is a lifetime counter and never decays, so one router reboot
+      // would paint the row red forever. Red only while the last failure is
+      // recent; amber once it is history.
+      var lf = m.last_fail || 0;
+      var lfAge = lf ? Date.now() / 1000 - lf : 0;
+      var failCls = !m.fail ? "dim" : lfAge < 3600 ? "bad" : "warn";
+      var failTitle = !m.fail ? "从未失败" : "累计 " + m.fail + " 次，最近一次 " + ago(lf);
       return "<tr>" +
         '<td><span class="glabel">' + esc(m.label) + "</span></td>" +
         '<td class="addr">' + esc(m.addr) + "</td>" +
         '<td class="num' + (tries ? "" : " dim") + '">' + fmt(tries) + "</td>" +
         '<td class="num">' + fmt(m.ok) + "</td>" +
-        '<td class="num ' + (m.fail ? "bad" : "dim") + '">' + fmt(m.fail) + "</td>" +
+        '<td class="num ' + failCls + '" title="' + failTitle + '">' + fmt(m.fail) + "</td>" +
         '<td class="num ' + latCls + '">' + (lat ? num(lat, 1) + " ms" : "—") + "</td>" +
         '<td class="num ' + prCls + '" title="' + prTitle + '">' +
           (pr == null ? "—" : num(pr, 1) + " ms") + "</td>" +

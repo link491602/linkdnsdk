@@ -61,8 +61,9 @@ txt_blocklist = ["rule/blocklist.txt"]
 txt_realiplist = ["rule/realiplist.txt"]
 txt_ddnslist = ["rule/ddnslist.txt"]
 txt_direct_ip = ["rule/direct_ip.txt"]
-# 原配置没有任何插件引用 rule/hosts.txt（该文件存在但未挂载），保持一致不加载
-txt_hosts = []
+# hosts：本地直接应答，查一次上游都不走。文件缺失只会警告，不会让服务起不来。
+# 典型用途：把某些「客户端每 40 秒轮询一次、但自己并不需要」的域名钉死。
+txt_hosts = ["rule/hosts.txt"]
 
 adguard_dir = "adguard"
 
@@ -78,7 +79,10 @@ override_file = "state/upstreams.json"
 
 [upstream.domestic]
 concurrent = 3
-timeout_ms = 3000
+# 国内 UDP 上游平时 10~30 ms，3000 ms 意味着断网时客户端要干等 3 秒。
+# 1200 ms 仍有 40 倍余量，而路由器重启那种场景能把等待压到 1.2 秒。
+# 国外组保持 3000：TLS + SOCKS5 握手本身就可能几百毫秒。
+timeout_ms = 1200
 addrs = [
   "udp://2400:3200::1",
   "udp://211.136.192.6",

@@ -1412,6 +1412,9 @@ fn upstreams_json(engine: &Arc<Engine>) -> Vec<u8> {
                 "tries": tries,
                 "ok": ok,
                 "fail": fail,
+                // 0 = never failed. Lets the panel separate "broken now" from
+                // "broke once, nine hours ago" — `fail` alone never decays.
+                "last_fail": m.last_fail.load(Ordering::Relaxed),
                 "adopted": adopted,
                 "avg_ms": if ok > 0 { ms as f64 / ok as f64 / 1000.0 } else { 0.0 },
                 // 0 = not probed yet; the UI shows "—" instead of "0 ms".

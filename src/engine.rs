@@ -964,14 +964,12 @@ impl Engine {
             return self.reject(&ctx, 0, "屏蔽AAAA", dnsmsg::nodata(&req));
         }
 
-        // One `load_full` for both: `marks` and `tags` must see the same
-        // rule set, and a reload landing between two loads would pair a mark
-        // set with the tag names of a different generation.
-        let (marks, tags) = {
-            let rules = self.rules.load_full();
-            let marks = rules.marks(&name, &self.learned);
-            (marks, rules.tags(marks))
-        };
+        // One `load_full` for marks, tags and hosts: a reload landing between
+        // two loads would pair a mark set with the tag names of a different
+        // generation, and the hosts lookup would read yet another one.
+        let rules = self.rules.load_full();
+        let marks = rules.marks(&name, &self.learned);
+        let tags = rules.tags(marks);
         let ctx = Ctx { name, qtype, tags, t0 };
 
         if sw.block_invalid {
@@ -1008,9 +1006,14 @@ impl Engine {
             }
         }
 
-        if let Some(ips) = self.hosts_lookup(&ctx.name) {
-            let msg = dnsmsg::response_for_hosts(&req, &qname, qtype, &ips);
-            return self.finish(&req, &ctx, Outcome::new(msg, "hosts", "-"), None, 0);
+        // `hosts` is empty by default, so this is one bool check on the common
+        // path. The old `hosts_lookup` did a second `load_full` plus a `Vec`
+        // clone on every query that reached here.
+        if !rules.hosts.is_empty() {
+            if let Some(ips) = rules.hosts.get(&ctx.name) {
+                let msg = dnsmsg::response_for_hosts(&req, &qname, qtype, ips);
+                return self.finish(&req, &ctx, Outcome::new(msg, "hosts", "-"), None, 0);
+            }
         }
 
         let (out, driving) = self.dispatch(&req, &ctx.name, marks, &sw).await;
@@ -1018,11 +1021,6 @@ impl Engine {
         // otherwise `finish` would keep filling a cache nobody reads.
         let store_key = if sw.cache { Some(key) } else { None };
         self.finish(&req, &ctx, out, store_key, driving)
-    }
-
-    fn hosts_lookup(&self, name: &str) -> Option<Vec<IpAddr>> {
-        let rules = self.rules.load_full();
-        rules.hosts.get(name).cloned()
     }
 
     /// Revalidate an expired cache entry in the background.

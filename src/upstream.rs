@@ -121,6 +121,13 @@ pub struct Upstream {
     pub ok: AtomicU64,
     /// Queries that failed (timeout / network / bad response).
     pub fail: AtomicU64,
+    /// Unix seconds of the most recent failure; 0 = never failed.
+    ///
+    /// `fail` is a lifetime counter and never decays, so one bad night (a
+    /// router reboot is the usual suspect) would leave the row looking broken
+    /// forever. Storing *when* it last happened lets the panel say "14 次，最近
+    /// 一次 9 小时前" instead of implying the member is down right now.
+    pub last_fail: AtomicU64,
     /// Queries whose answer was actually returned to the client (race winner).
     pub adopted: AtomicU64,
     pub total_ms: AtomicU64,
@@ -156,6 +163,7 @@ impl Upstream {
             tries: Default::default(),
             ok: Default::default(),
             fail: Default::default(),
+            last_fail: Default::default(),
             adopted: Default::default(),
             total_ms: Default::default(),
             probe_ms: Default::default(),
@@ -213,13 +221,23 @@ impl Upstream {
         Ok(resp)
     }
 
+    /// One failure: bump the lifetime counter and stamp the wall clock.
+    ///
+    /// Only the error path pays for the clock read, and that path has already
+    /// waited a full timeout — a `clock_gettime` next to it is noise.
+    fn note_fail(&self) {
+        self.fail.fetch_add(1, Ordering::Relaxed);
+        self.last_fail
+            .store(crate::engine::now_secs(), Ordering::Relaxed);
+    }
+
     pub async fn query(&self, req: &Message) -> Result<Reply, String> {
         self.tries.fetch_add(1, Ordering::Relaxed);
         let started = std::time::Instant::now();
         let resp = match self.exchange(req).await {
             Ok(v) => v,
             Err(e) => {
-                self.fail.fetch_add(1, Ordering::Relaxed);
+                self.note_fail();
                 return Err(e);
             }
         };
@@ -229,7 +247,7 @@ impl Upstream {
         if usable {
             self.ok.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.fail.fetch_add(1, Ordering::Relaxed);
+            self.note_fail();
         }
         self.total_ms.fetch_add(
             started.elapsed().as_micros() as u64,
@@ -561,6 +579,23 @@ impl Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fail` alone can never tell "down now" from "broke once last night",
+    /// so every failure must also stamp a wall-clock second.
+    #[test]
+    fn note_fail_stamps_the_clock() {
+        let u = Upstream::new(
+            parse_target("udp://127.0.0.1:1").unwrap(),
+            None,
+            None,
+            Duration::from_millis(10),
+        );
+        assert_eq!(u.last_fail.load(Ordering::Relaxed), 0, "starts at never");
+        u.note_fail();
+        let t = u.last_fail.load(Ordering::Relaxed);
+        assert!(t > 1_700_000_000, "expected unix seconds, got {t}");
+        assert_eq!(u.fail.load(Ordering::Relaxed), 1);
+    }
 
     /// The WebUI stores the *normalised* label and later deletes by that exact
     /// string, so `parse_target(label).label()` must be a fixed point.
