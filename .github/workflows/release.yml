@@ -1,29 +1,61 @@
 name: Release
 
+# 两种触发方式：
+#   1. push 一个 v* tag —— 正常发版路径。
+#   2. workflow_dispatch 手动指定 tag —— 补发用。
+#
+# 为什么需要第 2 条：GitHub 的 macOS arm64 runner 长期容量紧张，job 排队超过
+# 约 15 分钟拿不到机器就会被取消，报
+#   "The job was not acquired by Runner of type hosted even after multiple attempts"
+# 这不是代码或配置问题（v0.1.22 / v0.1.24 的 release 都栽在这上面）。有了
+# workflow_dispatch，失败后直接重跑即可，不必删 tag 重推——删 tag 会连带删掉
+# 已经发出去的 release 资产。
+#
+# 注意：tarball 名依赖 tag 号，所以 dispatch 时必须显式填 tag 输入；直接跑
+# main 分支会把名字写成 dnsdk-main-...。
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建并发布的 tag（例如 v0.1.25）"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+# 同一个 tag 只允许一个 release job 在跑，避免 push 与手动重跑同时上传同名资产。
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   macos:
     runs-on: macos-latest
+    # 只约束拿到机器之后的执行时长；排队时间不计入，拦不住上面说的 15 分钟取消。
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          # push 时是 refs/tags/vX.Y.Z；dispatch 时用输入里的 tag。
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release --locked
       - name: Package
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cd target/release
           shasum -a 256 dnsdk > dnsdk.sha256
-          tar czf "dnsdk-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz" dnsdk dnsdk.sha256
+          tar czf "dnsdk-${TAG}-aarch64-apple-darwin.tar.gz" dnsdk dnsdk.sha256
           cat dnsdk.sha256
       - name: Upload
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: target/release/dnsdk-*.tar.gz
           generate_release_notes: true

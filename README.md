@@ -913,6 +913,21 @@ rustup component add clippy    # 可选，装上后可跑 cargo clippy --release
 
 `[profile.release]` 已开 `lto = "thin"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`。
 
+### 发版
+
+```bash
+git tag -a v0.1.26 -m "v0.1.26"
+git push origin v0.1.26
+```
+
+推 tag 会触发 `.github/workflows/release.yml`：macOS 上 `cargo build --release --locked`
+→ 打 `dnsdk-<tag>-aarch64-apple-darwin.tar.gz` + `.sha256` → 挂到 GitHub Release。
+
+**发版卡在排队怎么办**：GitHub 的 macOS arm64 runner 经常容量不足，job 排队约 15 分钟
+拿不到机器就会被取消，报 `The job was not acquired by Runner of type hosted`。这不是
+配置问题。失败后在 Actions 页面点 **Run workflow**，分支选 `main`，`tag` 输入框填要补发的
+版本号（如 `v0.1.25`）即可重跑——**不要删 tag 重推**，那会连带删掉已经发出去的 release 资产。
+
 ---
 
 ## 致谢
