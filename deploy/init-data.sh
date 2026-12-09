@@ -10,6 +10,9 @@
 #
 # 特性：
 #   * 只读原目录，不修改 /Applications/mosdns 下任何文件
+#   * rule/ 只补不覆盖（--ignore-existing）：你在 dnsdk 侧加的白名单/黑名单/
+#     hosts 永远不会被这里的同步冲掉。srs/、adguard/、gen-seed/ 是订阅数据，
+#     仍然跟随源更新。
 #   * 不使用 --delete：你在 data/ 里手工新增的规则不会被删除
 #   * 需要 sudo：adguard/ 下部分 .rules 是 0600 root
 #   * 复制完成后把 data/ 的归属改成调用者，便于直接编辑
@@ -44,15 +47,30 @@ echo
 
 mkdir -p "$DST/rule" "$DST/srs" "$DST/adguard" "$DST/gen-seed"
 
+# copy_tree <标签> <源> <目标> [是否只补不覆盖]
+#
+# 两种复制语义，区别很重要：
+#   * srs/ adguard/ gen-seed/ —— 订阅数据。dnsdk 自己不联网更新，所以跟随源覆盖。
+#   * rule/ —— 用户手工维护的名单（白名单、黑名单、灰名单、hosts…）。
+#     这些文件一旦被源覆盖，在 dnsdk 侧做的放行/拦截会**静默消失**。
+#     例如 whitelist.txt 里的 domain:mcdn.bilivideo.cn，本机 mosdns 那份没有，
+#     覆盖回去就会让 B 站重新被广告规则拦掉。所以 rule/ 用 --ignore-existing：
+#     只补齐目标里缺的文件，绝不改动已有内容。
 copy_tree() {
-  local label="$1" src="$2" dst="$3"
+  local label="$1" src="$2" dst="$3" keep="${4:-0}"
   if [[ ! -d "$src" ]]; then
     echo "  跳过 ${label}（源不存在）"
     return 0
   fi
   mkdir -p "$dst"
-  # 不带 --delete：保留目标里用户自己新增的文件
-  if rsync -a "$src/" "$dst/" 2>/dev/null; then
+  local rc=0
+  if [[ "$keep" == "1" ]]; then
+    # 不带 --delete：保留目标里用户自己新增的文件
+    rsync -a --ignore-existing "$src/" "$dst/" 2>/dev/null || rc=$?
+  else
+    rsync -a "$src/" "$dst/" 2>/dev/null || rc=$?
+  fi
+  if [[ $rc -eq 0 ]]; then
     echo "  $label: $(find "$dst" -type f | wc -l | tr -d ' ') 个文件"
   else
     echo "  !! $label 复制不完整（检查权限）"
@@ -60,7 +78,8 @@ copy_tree() {
 }
 
 echo "==> 复制数据"
-copy_tree "rule"      "$SRC/rule"    "$DST/rule"
+# rule/ 只补不覆盖，其余订阅数据跟随源更新
+copy_tree "rule"      "$SRC/rule"    "$DST/rule"     1
 copy_tree "srs"       "$SRC/srs"     "$DST/srs"
 copy_tree "adguard"   "$SRC/adguard" "$DST/adguard"
 copy_tree "gen-seed"  "$SRC/gen"     "$DST/gen-seed"

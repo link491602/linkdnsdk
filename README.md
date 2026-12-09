@@ -821,9 +821,14 @@ sudo ./deploy/init-data.sh      # 把 mosdns 当前的 rule/ srs/ gen/ 单向同
 sudo ./deploy/install.sh        # 重启即合并进学习列表（seed 每次启动都会导入）
 ```
 
-`init-data.sh` 用的是 `rsync -a` 且**不带 `--delete`**：你在 `data/` 里新增的规则不会被删，
-但**同名文件会被 mosdns 的版本覆盖**。若你在 dnsdk 侧改过 `whitelist.txt` 之类的文件，
-先备份再同步。
+`init-data.sh` 对不同类型的目录用不同的复制语义：
+
+| 目录 | 语义 | 原因 |
+|---|---|---|
+| `rule/` | `--ignore-existing`，**只补不覆盖** | 白名单、黑名单、灰名单、hosts 是你手工维护的。在 dnsdk 侧加过的放行/拦截不能被一次同步静默抹掉 |
+| `srs/` `adguard/` `gen-seed/` | 跟随源覆盖 | 订阅数据，dnsdk 自己不联网更新，同步是唯一的更新途径 |
+
+两边都不带 `--delete`，所以在 `data/` 里新增的文件不会被删。
 
 两个程序不要同时运行（都绑 `:53`，互斥）。
 
