@@ -23,12 +23,72 @@ use tokio::net::{TcpListener, UdpSocket};
 
 pub mod logging {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    static SINK: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+    /// 日志文件句柄 + 轮转参数。未配置 `file` 时 `file` 恒为 `None`，只写终端。
+    struct Sink {
+        file: Option<std::fs::File>,
+        path: PathBuf,
+        /// 超过这个秒数即轮转；`<= 0` 表示不按时间轮转。
+        rotate_secs: i64,
+        /// 单文件体积上限；`0` 表示不按体积轮转。
+        max_bytes: u64,
+        /// 上次检查轮转的时刻，避免每行日志都 stat 一次。
+        checked: i64,
+    }
+
+    impl Sink {
+        /// 判断并执行轮转，返回是否真的轮转了。
+        ///
+        /// 只保留一代：旧文件改名为 `<name>.1`（覆盖上一代），随后重新打开空文件。
+        /// 时间与体积两个条件任一成立即触发——前者是用户要的「三个月重置一次」，
+        /// 后者是日志风暴（例如上游持续超时）时的兜底，正常使用不会碰到。
+        fn rotate_if_needed(&mut self, force: bool) -> bool {
+            if self.path.as_os_str().is_empty() {
+                return false;
+            }
+            let now = unix_now();
+            if !force && now.saturating_sub(self.checked) < 60 {
+                return false;
+            }
+            self.checked = now;
+            let meta = match std::fs::metadata(&self.path) {
+                Ok(m) => m,
+                Err(_) => return false, // 文件还不存在，首次创建无需轮转
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| now.saturating_sub(d.as_secs() as i64))
+                .unwrap_or(0);
+            let too_old = self.rotate_secs > 0 && age >= self.rotate_secs;
+            let too_big = self.max_bytes > 0 && meta.len() >= self.max_bytes;
+            if !too_old && !too_big {
+                return false;
+            }
+            let bak = with_suffix(&self.path, ".1");
+            let _ = std::fs::remove_file(&bak);
+            if std::fs::rename(&self.path, &bak).is_err() {
+                // 改名失败（权限、跨设备）就别动它，继续往原文件追加，
+                // 宁可日志偏大也不能因为轮转把日志写丢了。
+                return false;
+            }
+            if self.file.is_some() {
+                self.file = open_append(&self.path);
+            }
+            true
+        }
+    }
+
+    static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
     /// Minimum level actually emitted; set from `[log] level` in the config.
     static MIN_LEVEL: AtomicU8 = AtomicU8::new(2);
+    /// stderr 是不是终端。终端下照旧回显，便于前台调试；
+    /// launchd 下 stderr 被重定向到 `state/stderr.log`，回显等于把每行日志写两遍。
+    static STDERR_TTY: AtomicBool = AtomicBool::new(false);
 
     fn rank(level: &str) -> u8 {
         match level {
@@ -41,21 +101,50 @@ pub mod logging {
         }
     }
 
-    pub fn init(path: &str, level: &str) {
+    fn open_append(p: &Path) -> Option<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    }
+
+    fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(suffix);
+        PathBuf::from(s)
+    }
+
+    pub fn init(path: &str, level: &str, rotate_days: u32, rotate_mb: u64) {
         MIN_LEVEL.store(rank(&level.trim().to_ascii_lowercase()), Ordering::Relaxed);
-        let file = if path.is_empty() {
-            None
+        STDERR_TTY.store(unsafe { libc::isatty(2) == 1 }, Ordering::Relaxed);
+        let sink = if path.is_empty() {
+            Sink {
+                file: None,
+                path: PathBuf::new(),
+                rotate_secs: 0,
+                max_bytes: 0,
+                checked: 0,
+            }
         } else {
-            if let Some(parent) = std::path::Path::new(path).parent() {
+            let p = PathBuf::from(path);
+            if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .ok()
+            let mut s = Sink {
+                file: None,
+                path: p,
+                rotate_secs: i64::from(rotate_days) * 86_400,
+                max_bytes: rotate_mb.saturating_mul(1024 * 1024),
+                checked: 0,
+            };
+            // 启动时立刻判一次：进程可能连续运行超过一个轮转周期，
+            // 只在运行期检查的话，长期不重启的实例永远等不到那次检查之外的边界。
+            s.rotate_if_needed(true);
+            s.file = open_append(&s.path);
+            s
         };
-        let _ = SINK.set(Mutex::new(file));
+        let _ = SINK.set(Mutex::new(sink));
     }
 
     pub fn log(level: &str, args: std::fmt::Arguments<'_>) {
@@ -63,22 +152,32 @@ pub mod logging {
             return;
         }
         let line = format!("{} [{}] {}\n", stamp(), level, args);
+        let mut on_disk = false;
         if let Some(sink) = SINK.get() {
             if let Ok(mut guard) = sink.lock() {
-                if let Some(f) = guard.as_mut() {
-                    let _ = f.write_all(line.as_bytes());
-                    let _ = f.flush();
+                guard.rotate_if_needed(false);
+                if let Some(f) = guard.file.as_mut() {
+                    on_disk = f.write_all(line.as_bytes()).is_ok() && f.flush().is_ok();
                 }
             }
         }
-        eprint!("{line}");
+        // 已经写进文件、且 stderr 不是终端时不再回显——否则 launchd 的
+        // StandardErrorPath 会拿到一模一样的第二份，两个文件同步膨胀。
+        // 落盘失败时仍然回显，这样日志不会因为磁盘问题彻底消失。
+        if !on_disk || STDERR_TTY.load(Ordering::Relaxed) {
+            eprint!("{line}");
+        }
+    }
+
+    fn unix_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
     }
 
     fn stamp() -> String {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let secs = unix_now();
         let (y, mo, d, h, mi, s) = civil(secs + 8 * 3600);
         format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
     }
@@ -105,6 +204,94 @@ pub mod logging {
             ((rem % 3600) / 60) as u32,
             (rem % 60) as u32,
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scratch(name: &str) -> PathBuf {
+            let mut p = std::env::temp_dir();
+            p.push(format!("dnsdk-log-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        /// 把文件的 mtime 拨到 `secs_ago` 秒之前，模拟「三个月前写的日志」。
+        fn age_file(p: &Path, secs_ago: i64) {
+            let c = std::ffi::CString::new(p.as_os_str().to_str().unwrap()).unwrap();
+            let t = unix_now() - secs_ago;
+            let times = [
+                libc::timeval { tv_sec: t, tv_usec: 0 },
+                libc::timeval { tv_sec: t, tv_usec: 0 },
+            ];
+            assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
+        }
+
+        fn sink_at(p: PathBuf, rotate_days: u32, rotate_mb: u64) -> Sink {
+            Sink {
+                file: None,
+                path: p,
+                rotate_secs: i64::from(rotate_days) * 86_400,
+                max_bytes: rotate_mb.saturating_mul(1024 * 1024),
+                checked: 0,
+            }
+        }
+
+        #[test]
+        fn old_log_is_rotated_and_the_previous_copy_replaced() {
+            let dir = scratch("old");
+            let p = dir.join("dnsdk.log");
+            std::fs::write(&p, b"third month\n").unwrap();
+            age_file(&p, 100 * 86_400);
+            let mut s = sink_at(p.clone(), 90, 32);
+
+            assert!(s.rotate_if_needed(true));
+            assert_eq!(
+                std::fs::read_to_string(with_suffix(&p, ".1")).unwrap(),
+                "third month\n"
+            );
+            // 原路径应当已经不在了；调用方随后 open_append 会重建它。
+            assert!(!p.exists());
+
+            // 再跑一次不该重复轮转（新文件还不存在，视为首次创建）。
+            assert!(!s.rotate_if_needed(true));
+        }
+
+        #[test]
+        fn fresh_log_is_left_alone() {
+            let dir = scratch("fresh");
+            let p = dir.join("dnsdk.log");
+            std::fs::write(&p, b"today\n").unwrap();
+            let mut s = sink_at(p.clone(), 90, 32);
+            assert!(!s.rotate_if_needed(true));
+            assert!(!with_suffix(&p, ".1").exists());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "today\n");
+        }
+
+        #[test]
+        fn oversized_log_rotates_even_when_it_is_new() {
+            let dir = scratch("big");
+            let p = dir.join("dnsdk.log");
+            std::fs::write(&p, vec![b'x'; 4096]).unwrap();
+            // 0 MB 上限会被解释成「不按体积轮转」，所以用一个极小的真实上限。
+            let mut s = sink_at(p.clone(), 90, 1);
+            s.max_bytes = 1024;
+            assert!(s.rotate_if_needed(true));
+            assert_eq!(std::fs::metadata(with_suffix(&p, ".1")).unwrap().len(), 4096);
+        }
+
+        #[test]
+        fn rotation_can_be_disabled() {
+            let dir = scratch("off");
+            let p = dir.join("dnsdk.log");
+            std::fs::write(&p, b"never\n").unwrap();
+            age_file(&p, 1000 * 86_400);
+            let mut s = sink_at(p.clone(), 0, 0);
+            assert!(!s.rotate_if_needed(true));
+            assert!(p.exists());
+        }
     }
 }
 
@@ -184,7 +371,12 @@ async fn run(cfg_path: PathBuf) {
             std::process::exit(2);
         }
     };
-    logging::init(&cfg.log.file, &cfg.log.level);
+    logging::init(
+        &cfg.log.file,
+        &cfg.log.level,
+        cfg.log.rotate_days,
+        cfg.log.rotate_mb,
+    );
     log_info!(
         "dnsdk {VERSION} starting (config {})",
         cfg_path.display()

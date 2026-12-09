@@ -42,6 +42,11 @@
     <key>UserName</key>
     <string>root</string>
 
+    <!--
+      标准输出/错误。dnsdk 自己的日志走 `[log] file`（默认 state/dnsdk.log），
+      在非终端环境下不再回显到 stderr，所以 stderr.log 只承载 panic / abort 这类
+      进程级输出，不会与 dnsdk.log 重复。这两个文件不做轮转，正常一直是空的或几行。
+    -->
     <key>StandardOutPath</key>
     <string>/Applications/dnsdk/state/stdout.log</string>
     <key>StandardErrorPath</key>

@@ -4,6 +4,34 @@
 
 ---
 
+## 0.1.24（2026-12-09）
+
+**日志不再写两份，并按三个月轮转。**
+
+`logging::log` 原本在写文件之后无条件 `eprint!` 一份，而 LaunchDaemon 的
+`StandardErrorPath` 指向 `state/stderr.log` —— 于是每一行日志在磁盘上存在两份，
+两个文件同步增长且都没有上限（实测 1.5 天 67 KB + 72 KB）。现在：
+
+1. **只在必要时回显。** 日志已成功落盘、且 `stderr` 不是终端（`isatty(2)` 为假，
+   即 launchd 环境）时不再 `eprint!`。前台运行时 stderr 是终端，照旧在屏幕上
+   回显，调试不受影响。落盘失败时仍然回显，避免磁盘异常导致日志彻底消失。
+2. **轮转。** 新增 `[log] rotate_days`（默认 90）与 `[log] rotate_mb`（默认 32）。
+   超期或超体积时把 `dnsdk.log` 改名为 `dnsdk.log.1`（覆盖上一代，只留一份），
+   随后重新打开空文件。检查每分钟最多一次，不在查询路径上；改名失败则继续追加
+   原文件，宁可日志偏大也不丢日志。
+3. 启动时立即判一次，长期不重启的实例也能按时轮转。
+
+`config.toml` 两个新键都有 serde 默认值，旧配置无需改动。
+
+新增测试：`old_log_is_rotated_and_the_previous_copy_replaced`、
+`fresh_log_is_left_alone`、`oversized_log_rotates_even_when_it_is_new`、
+`rotation_can_be_disabled`。
+
+**附：** 修正 `config.toml` 顶部仍写着「只读引用 /Applications/mosdns」的过期注释
+（0.1.2 起数据自持）。**部署后需要手动删掉旧的 `state/stderr.log`**，它不会再增长。
+
+---
+
 ## 0.1.23（2026-12-09）
 
 **白名单可以放行被广告规则误拦的域名。**

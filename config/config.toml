@@ -1,9 +1,14 @@
 # dnsdk — 本机 DNS 分流器
-# 只读引用 /Applications/mosdns 下的规则源，所有状态写入本项目 state/ 目录。
+# 运行期只读 /Applications/dnsdk/data 下的规则源，所有状态写入本项目 state/ 目录。
 
 [log]
 level = "info"
 file = "state/dnsdk.log"
+# 日志轮转：超过 90 天把旧文件改名为 dnsdk.log.1（只留一代），重新开空文件。
+# rotate_mb 是体积兜底，正常使用几个月也到不了 32MB，只在日志风暴时起作用。
+# 两个值任一设为 0 即关闭对应的那一条判断。
+rotate_days = 90
+rotate_mb = 32
 
 [api]
 listen = "127.0.0.1:9099"

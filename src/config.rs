@@ -49,11 +49,24 @@ pub struct LogCfg {
     pub level: String,
     #[serde(default = "d_logfile")]
     pub file: String,
+    /// 日志文件超过这个天数就轮转：旧文件改名为 `<file>.1`，重新开一个空文件。
+    /// `0` 关闭按时间轮转。
+    #[serde(default = "d_rotate_days")]
+    pub rotate_days: u32,
+    /// 单个日志文件的体积上限（MB）。超过即轮转，用于兜住日志风暴。
+    /// `0` 关闭按体积轮转。
+    #[serde(default = "d_rotate_mb")]
+    pub rotate_mb: u64,
 }
 
 impl Default for LogCfg {
     fn default() -> Self {
-        Self { level: d_level(), file: d_logfile() }
+        Self {
+            level: d_level(),
+            file: d_logfile(),
+            rotate_days: d_rotate_days(),
+            rotate_mb: d_rotate_mb(),
+        }
     }
 }
 fn d_level() -> String {
@@ -61,6 +74,12 @@ fn d_level() -> String {
 }
 fn d_logfile() -> String {
     "state/dnsdk.log".into()
+}
+fn d_rotate_days() -> u32 {
+    90
+}
+fn d_rotate_mb() -> u64 {
+    32
 }
 
 #[derive(Debug, Clone, Deserialize)]

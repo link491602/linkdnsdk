@@ -133,7 +133,8 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.dnsdk.service.plist
 │   ├── adguard/             AdGuard 规则
 │   └── gen-seed/            学习列表种子
 └── state/
-    ├── dnsdk.log        运行日志
+    ├── dnsdk.log            运行日志（满 90 天轮转为 dnsdk.log.1）
+    ├── stderr.log           仅 panic / abort 等进程级输出
     ├── cache.dump           缓存持久化（每 10 小时 + 退出时落盘）
     └── gen/                 自学习列表（*rule.txt，格式与 mosdns 兼容）
 ```
@@ -510,6 +511,8 @@ geosite_cn=110177 geoip_cn=3679 direct_ip=1
 [log]
 level = "info"                       # error | warn | info | debug
 file  = "state/dnsdk.log"        # 空字符串 = 只输出到 stderr
+rotate_days = 90                 # 超过这个天数轮转：旧文件改名 .1（只留一代）
+rotate_mb   = 32                 # 体积兜底，正常用几个月也到不了，只在日志风暴时生效
 
 [api]
 listen = "127.0.0.1:9099"            # 与原 mosdns API 同端口（互斥运行，不冲突）
@@ -826,8 +829,14 @@ sudo ./deploy/install.sh        # 重启即合并进学习列表（seed 每次�
 
 ### 12.2 日常运维
 
-**日志**：`state/dnsdk.log`，按 `[log] level` 过滤，同时输出到 stderr
-（LaunchDaemon 下另存于 `state/stderr.log`）。
+**日志**：`state/dnsdk.log`，按 `[log] level` 过滤。
+
+- **只写一份**。0.1.24 起，日志已落盘且 stderr 不是终端时不再回显，所以 LaunchDaemon
+  下 `state/stderr.log` 只会收到 panic / abort 这类进程级信息，不再是主日志的第二份副本。
+  前台运行时 stderr 是终端，照旧在屏幕上回显。
+- **轮转**：`rotate_days = 90`（三个月）到了就把 `dnsdk.log` 改名为 `dnsdk.log.1`，
+  重新开一个空文件；只保留一代，上一代会被覆盖。`rotate_mb = 32` 是体积兜底，
+  用来防止上游持续超时之类的日志风暴写满磁盘。检查每分钟最多一次，不在查询路径上。
 
 **自愈**：`watch.rs` 每 2 秒采样一次 `getifaddrs` 指纹与系统时钟/单调时钟差值：
 
