@@ -414,19 +414,28 @@ var DATA = { total: 0, matched: 0, rows: [] };
 var chip = "";
 
 /* Chips are client-side: one request fetches everything the filter needs.
-   「未命中」是「缓存」的补集——面板上只看得到命中的，看不到没命中的，
-   而排查「这条为什么没走缓存」恰恰需要后者。 */
+   判定接收整行（r），不只是动作串——「未命中」看的是命中集合而不是动作。 */
 var CHIPS = [
   { k: "",       label: "全部",   test: function () { return true; } },
-  { k: "代理",   label: "代理",   test: function (a) { return a.indexOf("代理") >= 0; } },
-  { k: "直连",   label: "直连",   test: function (a) { return a.indexOf("直连") >= 0; } },
-  { k: "屏蔽",   label: "屏蔽",   test: function (a) { return a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0; } },
-  { k: "缓存",   label: "缓存",   test: function (a) { return a.indexOf("缓存") >= 0; } },
-  { k: "未命中", label: "未命中", title: "未命中缓存：真正走了上游解析或本地生成的查询",
-    test: function (a) { return a.indexOf("缓存") < 0; } },
-  { k: "无应答", label: "无应答", test: function (a) { return a.indexOf("无应答") >= 0 || a.indexOf("上游失败") >= 0; } },
+  { k: "代理",   label: "代理",   test: function (r) { return (r.action || "").indexOf("代理") >= 0; } },
+  { k: "直连",   label: "直连",   test: function (r) { return (r.action || "").indexOf("直连") >= 0; } },
+  { k: "屏蔽",   label: "屏蔽",
+    test: function (r) {
+      var a = r.action || "";
+      return a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0;
+    } },
+  { k: "缓存",   label: "缓存",   test: function (r) { return (r.action || "").indexOf("缓存") >= 0; } },
+  /* 「未命中」= 命中集合为空。规则集在 `tags()` 里对「一个集合都没命中」直接返回
+     字面量「未命中」，所以这里比的是标签，不是动作。它不是「缓存未命中」：
+     一个域名哪怕缓存里有，只要它不在任何集合里，命中集合仍然是「未命中」。 */
+  { k: "未命中", label: "未命中", title: "任何规则集合都没命中（命中集合列显示「未命中」），通常是首次访问的新域名",
+    test: function (r) { return r.tag === "未命中"; } },
+  { k: "无应答", label: "无应答", test: function (r) {
+      var a = r.action || "";
+      return a.indexOf("无应答") >= 0 || a.indexOf("上游失败") >= 0;
+    } },
   { k: "空应答", label: "本地空应答", title: "学到了「没有这个类型的记录」，本地直接回 NODATA，什么都没拦",
-    test: function (a) { return a === "记忆无记录"; } }
+    test: function (r) { return r.action === "记忆无记录"; } }
 ];
 
 function actionClass(a) {
@@ -516,7 +525,7 @@ function highlight(text, needle) {  if (!needle) return esc(text);
 function render() {
   var needle = $("q").value.trim();
   var test = CHIPS.filter(function (c) { return c.k === chip; })[0].test;
-  var rows = DATA.rows.filter(function (r) { return test(r.action || ""); });
+  var rows = DATA.rows.filter(test);
 
   var tb = $("logs").querySelector("tbody");
   if (!rows.length) {
