@@ -4,6 +4,26 @@
 
 ---
 
+## 0.1.23（2026-12-09）
+
+**白名单可以放行被广告规则误拦的域名。**
+
+`httpdns` 规则集里有 `||mcdn.bilivideo.cn^` —— B 站的 P2P CDN 节点。B 站播放器
+先试 P2P 再回退普通 CDN，于是连续 8 个镜像都拿 NXDOMAIN 才回退到 `upos-*`，
+表现为视频「一卡一卡」、页面中心显示几十 KB/s。0.1.22 及之前 `whitelist.txt`
+对它无效，因为 `MARK_ADGUARD` 在路由判定之前就返回了 NXDOMAIN。
+
+现在 `adguard_blocks()` 的判定改为「命中广告规则 **且** 未命中白名单」才拦截。
+`@@||` 例外语法仍然不支持（legacy 解析器只建黑名单，没有减法机制），放行只能
+靠白名单。语义上与 0.1.22 的 `manual_route()` 一致：操作者的显式意图高于第三方
+规则集。
+
+新增测试：`whitelist_outranks_the_ad_block_list`。
+
+**附：运行数据。** `data/rule/whitelist.txt` 增加 `domain:mcdn.bilivideo.cn`。
+
+---
+
 ## 0.1.22（2026-12-09）
 
 **名单审计后的归位修复。** 三处代码改动落在启动路径与决策分支上，DNS 查询

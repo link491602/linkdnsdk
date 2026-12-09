@@ -203,6 +203,17 @@ fn manual_route(marks: u32) -> bool {
     has(marks, MARK_WHITE) || has(marks, MARK_GREY) || has(marks, MARK_REALIP)
 }
 
+/// Whether the ad-block list should answer for this name.
+///
+/// A whitelist entry wins. The rule sets are third-party data that do block
+/// legitimate hosts — `||mcdn.bilivideo.cn^` sits in the `httpdns` set, and
+/// B站's player spends eight mirror lookups on NXDOMAIN before it falls back
+/// to the normal CDN, which reads as a stuttering video. Adding the name to
+/// `whitelist.txt` is the operator saying "this one must resolve".
+fn adguard_blocks(marks: u32) -> bool {
+    has(marks, MARK_ADGUARD) && !has(marks, MARK_WHITE)
+}
+
 /// Which side a non-`A`/`AAAA` query belongs to, and the mark to show for it.
 ///
 /// There is no FakeIP for these types, so every mark that `route_v4` would have
@@ -964,7 +975,7 @@ impl Engine {
             Some((MARK_NOV4, "记忆无V4 · A 查询 NODATA"))
         } else if sw.block_invalid && !manual && has(marks, MARK_NOV6) {
             Some((MARK_NOV6, "记忆无V6 · AAAA 查询 NODATA"))
-        } else if sw.adguard && has(marks, MARK_ADGUARD) {
+        } else if sw.adguard && adguard_blocks(marks) {
             Some((MARK_ADGUARD, "广告屏蔽 · NXDOMAIN"))
         } else if rules.hosts.contains_key(&name) {
             Some((0, "hosts 覆盖"))
@@ -1104,7 +1115,7 @@ impl Engine {
                 }
             }
         }
-        if sw.adguard && has(marks, MARK_ADGUARD) {
+        if sw.adguard && adguard_blocks(marks) {
             return self.reject(&ctx, MARK_ADGUARD, "广告屏蔽", dnsmsg::nxdomain(&req));
         }
         if has(marks, MARK_DDNS) {
@@ -1753,6 +1764,20 @@ mod tests {
         assert!(!manual_route(rules::bit(rules::MARK_NOV4)));
         assert!(!manual_route(rules::bit(rules::MARK_NOV6)));
         assert!(!manual_route(0));
+    }
+
+    /// A whitelist entry must be able to release a name the ad-block rule sets
+    /// have claimed. `||mcdn.bilivideo.cn^` lives in the `httpdns` set, and
+    /// blocking it made B站's player walk eight mirrors before falling back to
+    /// the normal CDN — which reads as a stuttering video.
+    #[test]
+    fn whitelist_outranks_the_ad_block_list() {
+        let ad = rules::bit(rules::MARK_ADGUARD);
+        let white = rules::bit(rules::MARK_WHITE);
+        assert!(adguard_blocks(ad), "没有白名单时广告规则照常拦截");
+        assert!(!adguard_blocks(ad | white), "白名单必须能放行被误拦的域名");
+        assert!(!adguard_blocks(white));
+        assert!(!adguard_blocks(0));
     }
 
     /// The panel sends both boxes at once, so the validators are the only thing
