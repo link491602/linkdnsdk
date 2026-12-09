@@ -51,6 +51,7 @@ dnsdk/
 │   └── logs.html                   内嵌查询日志页（同上）
 ├── docs/
 │   ├── review-2026-12-08.md        逐行对照原版 mosdns 的审查记录
+│   ├── health-check-2026-12-09.md  体检报告（架构、性能基线、外部审查处置、运维手册）
 │   ├── benchmark-mosdns.md         实测耗时/内存对比
 │   ├── screenshots/                界面截图（日志页、四类下钻弹窗）
 │   └── CHANGELOG.md                历史版本（README 只留当前版本）
