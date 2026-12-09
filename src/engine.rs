@@ -76,6 +76,10 @@ pub const SLOW_MS: u32 = 20;
 /// CDN subdomains; without a ceiling this map grows without bound and the
 /// panel has to sort all of it on every refresh.
 pub const TOP_CAP: usize = 20_000;
+/// Wake and interface-change arrive a few seconds apart; one rebuild covers
+/// both. Long enough to swallow the pair, short enough that a genuine second
+/// network change (moving to another Wi-Fi) still gets its own reset.
+const RESET_DEBOUNCE: Duration = Duration::from_secs(10);
 
 /// Count one hit in the hot-domain table, keeping it bounded.
 ///
@@ -478,6 +482,13 @@ pub struct Engine {
     /// Keys with a stale-refresh already in flight. Without this, N concurrent
     /// queries for the same expired name spawn N refreshes at once.
     refreshing: Mutex<HashSet<Key>>,
+    /// When the pools were last rebuilt. A wake is always followed by an
+    /// interface-fingerprint change a few seconds later (the radio
+    /// re-associates), and resetting on both events rebuilt every HTTP client
+    /// twice — the second reset throwing away the TLS sessions the first one
+    /// had just handshaked. Anything inside the debounce window is the same
+    /// event.
+    last_reset: Mutex<Option<Instant>>,
 }
 
 struct Ctx {
@@ -581,6 +592,7 @@ impl Engine {
             stats: Stats::default(),
             top: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashSet::new()),
+            last_reset: Mutex::new(None),
             started: Instant::now(),
             started_wall: now_secs(),
             cfg,
@@ -597,7 +609,32 @@ impl Engine {
         })
     }
 
+    /// Rebuild every member's connection pool, unless one already happened
+    /// inside [`RESET_DEBOUNCE`]. Used by the self-healing watcher.
     pub fn reset_upstreams(&self) {
+        self.reset_upstreams_within(RESET_DEBOUNCE);
+    }
+
+    /// Unconditional rebuild — the panel's 「重置」button means what it says.
+    pub fn reset_upstreams_now(&self) {
+        self.reset_upstreams_within(Duration::ZERO);
+    }
+
+    fn reset_upstreams_within(&self, window: Duration) {
+        {
+            let mut last = self.last_reset.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = *last {
+                let since = t.elapsed();
+                if since < window {
+                    crate::log_info!(
+                        "upstream reset skipped: pools were rebuilt {}s ago",
+                        since.as_secs()
+                    );
+                    return;
+                }
+            }
+            *last = Some(Instant::now());
+        }
         for g in [
             self.domestic.load_full(),
             self.foreign.load_full(),

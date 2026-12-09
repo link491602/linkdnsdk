@@ -63,7 +63,7 @@ pub async fn watch(engine: Arc<Engine>) {
         // asleep, so a large wall-clock jump means we just woke up.
         if sys_delta > inst_delta + 15 {
             crate::log_info!(
-                "wake detected (wall {sys_delta}s vs monotonic {inst_delta}s), resetting upstreams"
+                "wake detected (wall {sys_delta}s vs monotonic {inst_delta}s)"
             );
             engine.reset_upstreams();
             pending = None;
@@ -76,7 +76,7 @@ pub async fn watch(engine: Arc<Engine>) {
             pending = Some(Instant::now());
         } else if let Some(t) = pending {
             if t.elapsed() >= Duration::from_millis(1200) {
-                crate::log_info!("network change settled, resetting upstreams");
+                crate::log_info!("network change settled");
                 engine.reset_upstreams();
                 pending = None;
             }

@@ -329,7 +329,7 @@ async fn route(
             ),
         },
         ("POST", "/api/upstreams/reset") => {
-            engine.reset_upstreams();
+            engine.reset_upstreams_now();
             ("200 OK", "application/json", b"{\"reset\":true}".to_vec())
         }
         // On-demand latency probe. Never scheduled: each call sends one real

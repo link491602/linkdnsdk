@@ -896,7 +896,7 @@ rustup component add clippy    # 可选，装上后可跑 cargo clippy --release
 
 ## 附：变更记录
 
-完整历史见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **0.1.19**。
+完整历史见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **0.1.20**。
 
 ---
 
