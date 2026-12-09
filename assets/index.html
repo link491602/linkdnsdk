@@ -529,7 +529,10 @@
   @media (max-width: 560px) { .fgrid { grid-template-columns: 1fr; } }
 
   /* ---------- list modal (drill-down) ---------- */
-  .modal.wide { max-width: 880px; padding: 18px 20px 14px; }
+  /* 880px 装不下「域名 + 一长串 IPv6 应答 + DoH 上游」三列，以前必须拖底部横条
+     才能看到应答后半截。放宽到视口 94%（上限 1180px），配合下面几处允许折行，
+     让整行一屏可见；窄窗口仍会退回视口宽度，不会顶出屏幕。 */
+  .modal.wide { max-width: min(1180px, 94vw); padding: 18px 20px 14px; }
   .lhead { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
   .lhead h3 { margin: 0; flex: 0 0 auto; }
   .lhead .lsub { flex: 1; font-size: 12.5px; color: var(--dim); }
@@ -551,14 +554,19 @@
   .lscroll td { padding: 7px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
   .lscroll tr:last-child td { border-bottom: none; }
   .lscroll .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .lscroll .ans-cell { font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+  /* 应答列曾经是 nowrap，理由是「别把一条 IPv6 拆成两行」。但一条 AAAA 应答常有
+     4~8 个地址，nowrap 会把整张表顶出弹窗，只能靠横向拖动才能读全。
+     改成允许折行：正常在逗号后断开，只有单个 token 比列还宽时才硬断。 */
+  .lscroll .ans-cell { font-size: 11.5px; color: var(--text-2); white-space: normal; overflow-wrap: anywhere; }
   /* 应答列按百分比占位，否则浏览器会把富余宽度全给域名列，IP 反而被挤到换行。
-     `white-space: nowrap` 让单元格的 min-content 变成整条地址的宽度，
-     这样 `3000:8888:7777::b7` 不会被拆成两行；放不下时弹窗横向滚动。 */
-  .lscroll th.lans, .lscroll td.lans { width: 28%; }
-  /* 上游地址是一个整体（https://1.1.1.1:443/dns-query），从中间断开很难读；
-     宁可让弹窗横向滚动也不要折行。 */
-  .ups-cell { white-space: nowrap; }
+     折行放开后 34% 已经富余，收回到 30% 把宽度让给域名。 */
+  .lscroll th.lans, .lscroll td.lans { width: 30%; }
+  /* 域名列给个下限，避免 `xy120x236x56x25xy.mcdn.bilivideo.cn` 被切成
+     `bilivide` / `o.cn` 这种断法。折行点由 JS 插的 <wbr> 提供（每个点号后一个），
+     所以这里用 break-word 而不是 break-all：优先在标签边界断，单个超长标签才硬断。 */
+  .lscroll th:first-child, .lscroll td:first-child { min-width: 232px; overflow-wrap: break-word; }
+  /* 上游地址（https://1.1.1.1:443/dns-query）也从 nowrap 放开：宁可折行也不要横滚。 */
+  .ups-cell { white-space: normal; overflow-wrap: anywhere; }
   .ans { font-size: 11.5px; color: var(--dim); margin-top: 2px; word-break: break-all; }
 
   /* Action colouring, mirrors action_kind() in src/api.rs. */
@@ -1677,7 +1685,9 @@ var COL_ORDER = {
 
 function domainCell(r, key) {
   switch (key) {
-    case "name": return '<span class="mono">' + esc(r.name) + "</span>";
+    // 每个点号后插一个 <wbr>：长域名折行时优先断在标签边界，
+    // 而不是把 `bilivideo` 从中间劈开。
+    case "name": return '<span class="mono">' + esc(r.name).replace(/\./g, ".<wbr>") + "</span>";
     case "qtype": return '<span class="dim">' + esc(r.qtype) + "</span>";
     case "answers":
       return r.answers ? '<span class="mono ans-cell">' + esc(r.answers) + "</span>"

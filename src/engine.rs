@@ -1500,9 +1500,13 @@ impl Engine {
                 if dnsmsg::aaaa_records(&resp).is_empty() {
                     self.learn(Kind::Nov6, name);
                     self.stat(|s| &s.noanswer);
-                } else {
-                    self.stat(|s| &s.realip);
+                    // 动作必须跟着计数器走。这里以前一律写「直连」，导致
+                    // `noanswer` 涨了而日志里找不到一条 action == 无应答：
+                    // 面板上「无应答」卡片有数字、点进去却是空的，
+                    // 同时「直连」明细的扫描数比计数器多出同样多的行。
+                    return Outcome::new(resp, "无应答", label);
                 }
+                self.stat(|s| &s.realip);
                 Outcome::new(resp, "直连", label)
             }
             Err(e) => self.upstream_fail(req, e),

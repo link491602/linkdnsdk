@@ -413,13 +413,20 @@ var limitIdx = 0;
 var DATA = { total: 0, matched: 0, rows: [] };
 var chip = "";
 
-/* Chips are client-side: one request fetches everything the filter needs. */
+/* Chips are client-side: one request fetches everything the filter needs.
+   「未命中」是「缓存」的补集——面板上只看得到命中的，看不到没命中的，
+   而排查「这条为什么没走缓存」恰恰需要后者。 */
 var CHIPS = [
   { k: "",       label: "全部",   test: function () { return true; } },
   { k: "代理",   label: "代理",   test: function (a) { return a.indexOf("代理") >= 0; } },
   { k: "直连",   label: "直连",   test: function (a) { return a.indexOf("直连") >= 0; } },
-  { k: "屏蔽",   label: "屏蔽",   test: function (a) { return a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0; } },
+  { k: "屏蔽",   label: "屏蔽",   title: "含「记忆无记录」：与面板「屏蔽」卡片的归类一致",
+    test: function (a) {
+      return a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0 || a.indexOf("记忆无记录") >= 0;
+    } },
   { k: "缓存",   label: "缓存",   test: function (a) { return a.indexOf("缓存") >= 0; } },
+  { k: "未命中", label: "未命中", title: "未命中缓存：真正走了上游解析或本地生成的查询",
+    test: function (a) { return a.indexOf("缓存") < 0; } },
   { k: "无应答", label: "无应答", test: function (a) { return a.indexOf("无应答") >= 0 || a.indexOf("上游失败") >= 0; } }
 ];
 
@@ -434,7 +441,8 @@ function actionClass(a) {
 
 function renderChips() {
   $("chips").innerHTML = CHIPS.map(function (c) {
-    return '<button class="chip' + (c.k === chip ? " on" : "") + '" data-k="' + c.k + '">' + c.label + "</button>";
+    return '<button class="chip' + (c.k === chip ? " on" : "") + '" data-k="' + c.k + '"' +
+      (c.title ? ' title="' + esc(c.title) + '"' : "") + ">" + c.label + "</button>";
   }).join("");
   Array.prototype.forEach.call($("chips").querySelectorAll(".chip"), function (el) {
     el.onclick = function () {
