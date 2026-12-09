@@ -414,6 +414,11 @@
     color: var(--accent); border-color: var(--accent);
     background: var(--accent-soft); font-weight: 500;
   }
+  /* 前置拦截：命中后根本走不到 route_v4，用警示色把它和正常走向区分开。 */
+  .pill.gate {
+    color: var(--bad); border-color: var(--bad);
+    background: var(--bad-soft);
+  }
 
   /* ---------- rules ---------- */
   .rule-grid {
@@ -1776,6 +1781,8 @@ async function doMatch() {
                : '<span class="dim">未命中</span>') +
       "</span></div>" +
       '<div class="row"><span class="k">v4 走向</span><span class="pill">' + esc(m.route_v4) + "</span></div>" +
+      (m.gate ? '<div class="row"><span class="k">前置拦截</span><span class="pill gate">' + esc(m.gate) +
+        ' · 实际不走上面的走向</span></div>' : "") +
       '<div class="row"><span class="k">mark 位图</span><span class="mono dim">0x' + Number(m.marks).toString(16) + "</span></div>";
   } catch (e) {
     out.className = "bad";

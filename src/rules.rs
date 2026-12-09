@@ -348,6 +348,22 @@ pub fn has(marks: u32, mark: u8) -> bool {
     marks & bit(mark) != 0
 }
 
+/// A host name we are willing to keep: ASCII letters, digits, dot, hyphen and
+/// underscore, at most 253 bytes.
+///
+/// Shared by the runtime learner and the startup list loader. The loader used
+/// to accept any text after the `full:` / `domain:` prefix, so the mosdns-era
+/// `domain_output` leftovers (`full:0000000001\ 2026-11-02\ host #d=20795`,
+/// with the hit count and date still glued on) were read back into the matcher
+/// on every boot and written out again on every flush.
+pub fn is_learnable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+}
+
 // ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
@@ -824,9 +840,15 @@ pub fn load_text_domains(set: &mut DomainSet, path: &Path, default_day: u32) -> 
             continue;
         }
         if let Some(rest) = line.strip_prefix("full:") {
-            set.add_exact_day(rest.trim(), day);
+            let d = rest.trim();
+            if is_learnable(d) {
+                set.add_exact_day(d, day);
+            }
         } else if let Some(rest) = line.strip_prefix("domain:") {
-            set.add_suffix(rest.trim());
+            let d = rest.trim();
+            if is_learnable(d) {
+                set.add_suffix(d);
+            }
         } else if let Some(rest) = line.strip_prefix("keyword:") {
             set.add_keyword(rest.trim());
         } else if let Some(rest) = line.strip_prefix("regexp:") {
@@ -892,6 +914,42 @@ mod tests {
         assert_eq!(mark_tag(0), "");
         assert_eq!(mark_tag(MARK_UNKNOWN), "未命中");
         assert_eq!(mark_tag(MARK_GREY), "灰名单");
+    }
+
+    /// The startup loader used to accept anything after `full:` / `domain:`,
+    /// so the mosdns `domain_output` leftovers — hit count and date still glued
+    /// to the front with backslashes — were re-read into the matcher on every
+    /// boot and written back out on every flush.
+    #[test]
+    fn loader_drops_mosdns_era_junk_lines() {
+        let p = std::env::temp_dir().join(format!("dnsdk-junk-{}.txt", std::process::id()));
+        std::fs::write(
+            &p,
+            r#"full:0000000001\ 2026-08-22\ rr0.googlevideo.com #d=20795
+full:good.example #d=20795
+domain:ok.example
+"#,
+        )
+        .unwrap();
+        let mut set = DomainSet::default();
+        load_text_domains(&mut set, &p, 0).unwrap();
+        std::fs::remove_file(&p).ok();
+
+        // The file's `#d=20795` overrides the default day, so ask one day later.
+        assert!(set.fresh_exact("good.example", 20_796));
+        assert!(
+            !set.fresh_exact("0000000001\\ 2026-08-22\\ rr0.googlevideo.com", 20_796),
+            "带计数前缀的脏行不能进入匹配器"
+        );
+    }
+
+    #[test]
+    fn is_learnable_accepts_only_host_characters() {
+        assert!(is_learnable("good.example"));
+        assert!(is_learnable("a-b_c.d"));
+        assert!(!is_learnable(""));
+        assert!(!is_learnable(r"0000000001\ 2026-08-22\ x.com"));
+        assert!(!is_learnable("a b.com"));
     }
 
     #[test]

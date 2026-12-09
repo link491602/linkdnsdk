@@ -178,8 +178,29 @@ fn route_v6(marks: u32) -> (Route, u8) {
 /// decided the answer, and it is the first hit in `route_v4`'s chain — not the
 /// first one in the string, which is sorted by mark number. Exposed so the UI can
 /// highlight the one that mattered instead of leaving the reader to guess.
+/// Result of evaluating a name for the debug endpoint.
+///
+/// `gate` is the pre-route branch `handle()` would answer with, as
+/// `(mark, label)`; `None` means the name really does follow `route`.
+pub struct Inspect {
+    pub marks: u32,
+    pub tags: String,
+    pub route: String,
+    pub gate: Option<(u8, &'static str)>,
+}
+
 pub fn driving_mark(marks: u32) -> u8 {
     route_v4(marks).1
+}
+
+/// `true` when the name carries a route the operator wrote by hand.
+///
+/// Those outrank the learned "no IPv4 / no IPv6" memories: `push.apple.com`
+/// sits in both `whitelist.txt` and `nov4rule.txt`, and the stale memory used
+/// to win, so its A query returned NODATA forever and the whitelist line did
+/// nothing. An explicit route always beats an automatic observation.
+fn manual_route(marks: u32) -> bool {
+    has(marks, MARK_WHITE) || has(marks, MARK_GREY) || has(marks, MARK_REALIP)
 }
 
 /// Which side a non-`A`/`AAAA` query belongs to, and the mark to show for it.
@@ -922,12 +943,40 @@ impl Engine {
     }
 
     /// Debug helper used by `/api/match`.
-    pub fn inspect(&self, name: &str) -> (u32, String, String) {
+    /// What the debug panel needs: the matched sets, the v4 route, and the
+    /// pre-route branch that would answer first (empty when none applies).
+    ///
+    /// `handle()` short-circuits on the blacklist, `hosts` and the learned
+    /// no-A/no-AAAA memories *before* it ever consults `route_v4`. Reporting
+    /// only the route made the panel claim `ip.istatmenus.app → 灰名单/Fakeip`
+    /// while the live path actually answered NODATA from `hosts`.
+    pub fn inspect(&self, name: &str) -> Inspect {
+        let name = dnsmsg::normalize_str(name);
         let rules = self.rules.load_full();
-        let marks = rules.marks(name, &self.learned);
+        let marks = rules.marks(&name, &self.learned);
         let tags = rules.tags(marks);
         let (route, mark) = route_v4(marks);
-        (marks, tags, format!("{:?}/{}", route, mark))
+        let sw = self.sw.load_full();
+        let manual = manual_route(marks);
+        let gate = if sw.block_invalid && has(marks, MARK_BLOCKLIST) {
+            Some((MARK_BLOCKLIST, "黑名单 · NXDOMAIN"))
+        } else if sw.block_invalid && !manual && has(marks, MARK_NOV4) {
+            Some((MARK_NOV4, "记忆无V4 · A 查询 NODATA"))
+        } else if sw.block_invalid && !manual && has(marks, MARK_NOV6) {
+            Some((MARK_NOV6, "记忆无V6 · AAAA 查询 NODATA"))
+        } else if sw.adguard && has(marks, MARK_ADGUARD) {
+            Some((MARK_ADGUARD, "广告屏蔽 · NXDOMAIN"))
+        } else if rules.hosts.contains_key(&name) {
+            Some((0, "hosts 覆盖"))
+        } else {
+            None
+        };
+        Inspect {
+            marks,
+            tags,
+            route: format!("{:?}/{}", route, mark),
+            gate,
+        }
     }
 
     pub async fn handle(self: &Arc<Self>, req: Message, entry: Entry) -> Message {
@@ -1037,14 +1086,22 @@ impl Engine {
         let ctx = Ctx { name, qtype, tags, t0 };
 
         if sw.block_invalid {
-            if has(marks, MARK_NOV4) && qtype == RecordType::A {
-                return self.reject(&ctx, MARK_NOV4, "记忆无记录", dnsmsg::nodata(&req));
-            }
-            if has(marks, MARK_NOV6) && qtype == RecordType::AAAA {
-                return self.reject(&ctx, MARK_NOV6, "记忆无记录", dnsmsg::nodata(&req));
-            }
+            // The blacklist is an explicit "never resolve this" instruction, so
+            // it answers before any learned memory: a name that is both blocked
+            // and remembered as having no A record used to come back NODATA for
+            // A but NXDOMAIN for AAAA. One answer for every type is clearer.
             if has(marks, MARK_BLOCKLIST) {
                 return self.reject(&ctx, MARK_BLOCKLIST, "黑名单", dnsmsg::nxdomain(&req));
+            }
+            // A learned "no IPv4 / no IPv6" memory must not override a route the
+            // operator wrote by hand.
+            if !manual_route(marks) {
+                if has(marks, MARK_NOV4) && qtype == RecordType::A {
+                    return self.reject(&ctx, MARK_NOV4, "记忆无记录", dnsmsg::nodata(&req));
+                }
+                if has(marks, MARK_NOV6) && qtype == RecordType::AAAA {
+                    return self.reject(&ctx, MARK_NOV6, "记忆无记录", dnsmsg::nodata(&req));
+                }
             }
         }
         if sw.adguard && has(marks, MARK_ADGUARD) {
@@ -1678,6 +1735,24 @@ mod tests {
 
         // Nothing matched → the unknown mark, which no pill will ever equal.
         assert_eq!(driving_mark(0), rules::MARK_UNKNOWN);
+    }
+
+    /// A hand-written route must outrank the learned no-A/no-AAAA memory.
+    /// `push.apple.com` is in both `whitelist.txt` and `nov4rule.txt`; before
+    /// this rule the memory won and its A query returned NODATA forever.
+    #[test]
+    fn manual_route_outranks_learned_memories() {
+        let white_nov4 = rules::bit(rules::MARK_WHITE) | rules::bit(rules::MARK_NOV4);
+        assert!(manual_route(white_nov4), "白名单必须挡住 nov4 记忆");
+        let grey_nov6 = rules::bit(rules::MARK_GREY) | rules::bit(rules::MARK_NOV6);
+        assert!(manual_route(grey_nov6), "灰名单必须挡住 nov6 记忆");
+        let realip_nov4 = rules::bit(rules::MARK_REALIP) | rules::bit(rules::MARK_NOV4);
+        assert!(manual_route(realip_nov4), "realiplist 也必须挡住 nov4 记忆");
+
+        // Nothing hand-written → the learned memory still applies.
+        assert!(!manual_route(rules::bit(rules::MARK_NOV4)));
+        assert!(!manual_route(rules::bit(rules::MARK_NOV6)));
+        assert!(!manual_route(0));
     }
 
     /// The panel sends both boxes at once, so the validators are the only thing

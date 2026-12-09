@@ -4,6 +4,45 @@
 
 ---
 
+## 0.1.22（2026-12-09）
+
+**名单审计后的归位修复。** 三处代码改动落在启动路径与决策分支上，DNS 查询
+热路径只多了一次 `u32` 位测试（`has()` 内联后与原来同量级）。
+
+1. **黑名单改为最先应答。** 原来顺序是 `NOV4` → `NOV6` → `BLOCKLIST`，一个
+   同时被拉黑、又被记忆成「无 A 记录」的域名会得到 A 查询 NODATA、AAAA 查询
+   NXDOMAIN 两种答案。黑名单是「永不解析」的明确指令，现在它对所有类型都先
+   返回 NXDOMAIN。
+2. **学习记忆不再覆盖手工名单。** `push.apple.com` 同时存在于 `whitelist.txt`
+   和 `nov4rule.txt`，原来 `NOV4` 抢先，A 查询永远 NODATA，白名单那一行等于
+   没写。现在命中 `MARK_WHITE` / `MARK_GREY` / `MARK_REALIP` 的域名跳过
+   `NOV4` / `NOV6` 拦截 —— 手工名单是操作者的明确意图，优先级高于一条陈旧的
+   自动记忆。
+3. **启动加载自学习名单时过滤非法主机名。** `load_text_domains` 原来接受
+   `full:` / `domain:` 之后的任意文本，于是从 mosdns 的 `domain_output` 带过来
+   的「命中次数 + 日期 + 域名」脏行（`full:0000000001\ 2026-11-02\ host`）每次
+   启动都被读进匹配器、每次落盘又被写回去。现在复用 `is_learnable`
+   （已从 `learn.rs` 提到 `rules.rs`，两条路径共用一套校验）。
+4. **分流调试面板显示前置拦截。** `inspect()` 原来只算 `route_v4`，而
+   `handle()` 会在它之前就因黑名单 / `hosts` / `NOV4` / `NOV6` 应答。于是
+   `ip.istatmenus.app` 在界面上显示「灰名单 / Fakeip」，实际却返回 NODATA。
+   新增 `gate` 字段（含命中的 mark 与文字说明），前端用警示色单列一行。
+   同时 `inspect()` 现在会先规范化域名（去尾点、转小写），与 `handle()` 一致。
+
+新增测试：`loader_drops_mosdns_era_junk_lines`、
+`is_learnable_accepts_only_host_characters`。
+
+**附：运行数据修复（不在仓库内，已对运行目录生效）。**
+
+- `data/rule/blocklist.txt` 的两条正则 `^.*.lan$` / `^.*.arpa$` 补上转义，
+  改为 `^.*\.lan$` / `^.*\.arpa$`。未转义时 `a.mylan` 这类域名会被误判为
+  黑名单。
+- `data/rule/blocklist.txt` 删掉与 `hosts.txt` 重复的那条 Prime Video 遥测域名，
+  保留 `hosts.txt` 里同一域名的 `127.0.0.1 ::1` 回环 —— 原来 `blocklist`
+  先命中，`hosts` 那一行完全无效。
+
+---
+
 ## 0.1.21（2026-12-09）
 
 **一次外部代码审查后的加固。** 四条代码修正 + 两处文档纠正，全部落在冷路径

@@ -1366,17 +1366,22 @@ fn set_switch(engine: &Arc<Engine>, body: &[u8]) -> Result<(), String> {
 
 fn match_json(engine: &Arc<Engine>, query: &str) -> Vec<u8> {
     let name = qparam(query, "name").map(percent_decode).unwrap_or_default();
-    let (marks, tags, route) = engine.inspect(&name);
-    // `tags` lists every set that matched, ordered by mark number; the highlight
-    // has to follow `route_v4`'s chain instead, so ship the winning mark too.
-    let mark = crate::engine::driving_mark(marks);
+    let ins = engine.inspect(&name);
+    // A pre-route branch answers before `route_v4` is ever consulted, so the
+    // highlighted set has to be that branch's mark, not the route's — a plain
+    // blacklisted name would otherwise light up "未命中".
+    let mark = match ins.gate {
+        Some((m, _)) => m,
+        None => crate::engine::driving_mark(ins.marks),
+    };
     json!({
         "name": name,
-        "marks": marks,
-        "tags": tags,
-        "route_v4": route,
+        "marks": ins.marks,
+        "tags": ins.tags,
+        "route_v4": ins.route,
         "mark": mark,
         "mark_tag": rules::mark_tag(mark),
+        "gate": ins.gate.map(|(_, label)| label).unwrap_or(""),
     })
     .to_string()
     .into_bytes()

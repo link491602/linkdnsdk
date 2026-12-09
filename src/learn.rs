@@ -4,7 +4,7 @@
 //! path picks them up on the next query) and flushed to `state/gen/*.txt`
 //! periodically.
 
-use crate::rules::Learned;
+use crate::rules::{is_learnable, Learned};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -143,15 +143,6 @@ impl Learner {
             ("特殊域名", f(&self.learned.sv4)),
         ]
     }
-}
-
-/// A host name we are willing to persist into the learned lists.
-fn is_learnable(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 253
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
 }
 
 fn write_atomic(path: &Path, lines: &[String]) -> Result<(), String> {

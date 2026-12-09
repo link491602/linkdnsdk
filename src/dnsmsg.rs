@@ -61,9 +61,13 @@ pub fn encode_truncated(mut msg: Message, limit: usize) -> Vec<u8> {
 
 /// Lowercase ASCII form without the trailing dot, as used by the rule engine.
 pub fn normalize(name: &Name) -> String {
-    let s = name.to_ascii();
-    let s = s.trim_end_matches('.').to_ascii_lowercase();
-    s
+    normalize_str(&name.to_ascii())
+}
+
+/// The same normalization for a name that arrived as plain text — the debug
+/// endpoint receives a raw query string, not a parsed [`Name`].
+pub fn normalize_str(s: &str) -> String {
+    s.trim_end_matches('.').to_ascii_lowercase()
 }
 
 pub fn empty_reply(req: &Message, rcode: ResponseCode) -> Message {

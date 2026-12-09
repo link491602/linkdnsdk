@@ -294,7 +294,7 @@ foreign_ecs_listen = ["127.0.0.1:4444"]   # 留空 = 不开放
 | `config.rs` | TOML 配置解析与默认值 |
 | `rules.rs` | 规则引擎：`.srs` 订阅集 + 文本列表 + AdGuard + geoip，复刻 `domain_mapper` 语义 |
 | `srs.rs` | sing-box `.srs` 二进制格式解析（LOUDS 紧凑前缀树，零拷贝查询） |
-| `engine.rs` | 分流流水线：类型屏蔽 → 黑名单 → 缓存 → 按 mark 路由 → 学习 |
+| `engine.rs` | 分流流水线：类型屏蔽 → 黑名单 → 广告 → DDNS → hosts → 缓存 → 按 mark 路由 → 学习 |
 | `upstream.rs` | 上游客户端：UDP / TCP / DoH / SOCKS5，并发竞速取首个可用应答 |
 | `cache.rs` | LRU 缓存，支持懒过期（stale 返回 + 后台刷新）与二进制落盘 |
 | `learn.rs` | 自学习列表（记忆直连/代理/无V4/无V6/特殊域名），原子写盘 |
@@ -416,6 +416,11 @@ switch9=B、switch13=A，其余按配置映射；生效分支为 `sequence_*_cnf
    这条路径上写（`classify_unknown_v4`），直连路径（`local_lookup`）不写。
    差别只在于：一个 geosite_cn 域名如果国内 DNS 返回空，原版会记住，本实现下次再查一次。
    另外超时/网络错误**不会**被学成"永久无 V4"（原版同样不会，因为根本没走到那一步）。
+
+   **记忆不会覆盖手工名单**（0.1.22 起）：命中 `whitelist` / `greylist` / `realiplist`
+   的域名即使被记成「无 V4 / 无 V6」，也照常按手工路由解析。`push.apple.com` 同时
+   存在于白名单和 `nov4rule.txt`，在 0.1.21 及之前它的 A 查询永远是 NODATA —— 白名单
+   那一行等于没写。
 
 7. **特殊域名（sv4 / `Route::Empty`）恒为空。**
    读取侧（mark 4 → 返回空 NOERROR）是完整的，但原版唯一的写入点在
