@@ -607,9 +607,12 @@ pub fn load_hosts(map: &mut HashMap<String, Vec<IpAddr>>, path: &Path) -> Result
             None => continue,
         };
         let ips: Vec<IpAddr> = it.filter_map(|s| s.parse().ok()).collect();
-        if !ips.is_empty() {
-            map.entry(name).or_default().extend(ips);
-        }
+        // A name with no address is a deliberate "there is nothing here": it
+        // stays in the map with an empty list, so `response_for_hosts` answers
+        // an empty NOERROR (NODATA). That is the honest way to silence a client
+        // that keeps polling a name you do not want resolved — better than
+        // pointing it at 0.0.0.0, which some stacks route to localhost.
+        map.entry(name).or_default().extend(ips);
     }
     Ok(())
 }
@@ -953,6 +956,22 @@ mod tests {
         load_text_domains(&mut s, &path, 500).unwrap();
         assert!(s.fresh_exact("a.example", 500));
         assert!(!s.fresh_exact("a.example", 520));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A hosts line with no address must survive loading as an *empty* entry,
+    /// which is what turns into a NODATA answer. Dropping it would silently
+    /// turn "silence this name" back into "resolve it upstream".
+    #[test]
+    fn hosts_name_without_address_means_nodata() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts.txt");
+        std::fs::write(&path, "deny.example\nkeep.example 1.2.3.4\n").unwrap();
+        let mut m = HashMap::new();
+        load_hosts(&mut m, &path).unwrap();
+        assert_eq!(m.get("deny.example").map(|v| v.len()), Some(0));
+        assert_eq!(m.get("keep.example").map(|v| v.len()), Some(1));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

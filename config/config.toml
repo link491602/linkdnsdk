@@ -62,7 +62,10 @@ txt_realiplist = ["rule/realiplist.txt"]
 txt_ddnslist = ["rule/ddnslist.txt"]
 txt_direct_ip = ["rule/direct_ip.txt"]
 # hosts：本地直接应答，查一次上游都不走。文件缺失只会警告，不会让服务起不来。
-# 典型用途：把某些「客户端每 40 秒轮询一次、但自己并不需要」的域名钉死。
+# 两种写法：
+#   example.com 1.2.3.4   固定应答
+#   example.com           只有域名没有地址 = 拒绝（NODATA：NOERROR + 0 条记录）
+# 判定排在响应缓存之前，所以改完重启即生效，不用等旧缓存过期。
 txt_hosts = ["rule/hosts.txt"]
 
 adguard_dir = "adguard"
