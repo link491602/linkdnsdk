@@ -4,6 +4,44 @@
 
 ---
 
+## 0.1.21（2026-12-09）
+
+**一次外部代码审查后的加固。** 四条代码修正 + 两处文档纠正，全部落在冷路径
+或极低成本路径上，DNS 查询热路径没有新增指令。
+
+1. **SOCKS5 配置失败改为 fail-closed。** 原来 `build_client` 里
+   `if let Ok(p) = reqwest::Proxy::all(...)` 会把解析不了的代理串静默跳过，
+   最后的 `b.build().unwrap_or_else(|_| Client::new())` 更会退化成**无代理、
+   无固定地址**的裸客户端 —— 等于把境外 DoH 查询直接发出去。现在
+   `build_client` / `Upstream::new` 返回 `Result`，`Group::from_cfg` 向上传播，
+   构建失败就在日志里报错并回退到 `config.toml` 基线（基线也坏才 `exit(2)`）。
+   `reset()` 失败则保留旧客户端（它仍带代理，比裸客户端安全）。
+2. **启动时对 `state/socks5.txt` / `state/ecs.txt` 跑与 WebUI 同一套校验。**
+   手改坏的覆盖值不再被无条件注入，而是警告后回落到 `config.toml`。
+3. **负缓存 TTL 两处修正**（RFC 2308 §5）：
+   - `cache_ttl` 改为 `min(SOA.MINIMUM, SOA 记录自身 TTL)`，原来只取 MINIMUM；
+   - `set_ttl_all` 同时改写 Authority 区的 SOA。原来只改 Answer 区，而
+     NXDOMAIN / NODATA 的 Answer 区是空的，等于客户端每次命中的负答案都带着
+     原始 SOA TTL 回去，可能在本机已经重新验证之后仍把域名当「不存在」缓存着。
+4. **缓存键补上 QCLASS，命中时恢复本次请求的问题区。** 原来
+   `example.com CH TXT` 与 `example.com IN TXT` 会命中同一条；命中又只替换 DNS ID，
+   缓存里的 qname 大小写是首次查询时那个，用 0x20 编码的客户端会当成伪造包丢弃。
+   落盘格式（DRC2）没有 qclass 字段，`save` 只写 IN 条目、`load` 按 IN 还原，
+   因此升级不丢已有缓存。
+5. **文档纠正：dns.google 不是「误抄」。** `upstream_overrides.json` 的
+   `foreign[0]` 是 `enabled: true` 的 `https://dns.google/dns-query`
+   （`dial_addr: 8.8.8.8`），即 mosdns 运行时真实在用的配置。dnsdk 用
+   `8.8.8.8` 的 IP URL 属于有意简化（省掉对 `dns.google` 的解析依赖），
+   两者是同一套 Google Public DNS 后端。详见 0.1.3 条目下的更正。
+6. **`max_inflight` 注释改为准确表述。** 它是**按监听器**独立计数而非全局预算，
+   满载理论值 7 × 512 在竞速场景可能超过 plist 的 4096 fd 软限制；同时删掉
+   「满了不丢包」的说法 —— 应用层背压不阻止内核缓冲区满时丢包。
+
+新增测试：`negative_ttl_takes_the_tighter_of_soa_ttl_and_minimum`、
+`set_ttl_all_rewrites_the_authority_soa`、`qclass_is_part_of_the_identity`、
+`a_broken_socks5_fails_the_build_instead_of_going_direct`。
+50 测试通过，`clippy --all-targets -D warnings` 干净。
+
 ## 0.1.20（2026-12-09）
 
 **唤醒后不再连着重置两次连接池。**
@@ -560,8 +598,16 @@ DNS 查询热路径、分流语义、缓存、并发竞速一行未动。
 
 3. **国外上游对齐原配置。** 去掉 `https://dns.google/dns-query`，
    改为 `1.1.1.1` + `8.8.8.8`，与 `sub_config/forward_nocn.yaml` 的 `foreign` 组
-   （aliapi, concurrent 2）逐条一致。原配置里没有 dns.google，它是从 mosdns 的
-   `upstream_overrides.json`（界面里的候选池）误抄进来的。
+   （aliapi, concurrent 2）逐条一致。
+
+   > **更正（2026-12-09 复核）。** 这一条原先写的是「原配置里没有 dns.google，
+   > 它是从 `upstream_overrides.json`（界面里的候选池）误抄进来的」，那句话是错的。
+   > `upstream_overrides.json` 的 `foreign[0]` 是 `enabled: true` 的
+   > `https://dns.google/dns-query`（`dial_addr: 8.8.8.8`、`socks5: 127.0.0.1:7887`），
+   > 也就是 mosdns **运行时真正在用的**配置，不是候选池。实际差异只有 URL 写法：
+   > mosdns 用 `dns.google` 域名（SNI 为 `dns.google`），dnsdk 用 `8.8.8.8` 的
+   > IP URL（SNI 为 `8.8.8.8`）。两者指向同一套 Google Public DNS 后端，功能等价，
+   > 因此保留现状；差异记在这里以免下次又被误读成「漏配」。
 
 ## 0.1.3（2026-12-08）
 

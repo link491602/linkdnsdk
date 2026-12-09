@@ -152,9 +152,14 @@ pub struct Reply {
 }
 
 impl Upstream {
-    fn new(target: Target, socks5: Option<String>, ecs: Option<IpAddr>, timeout: Duration) -> Self {
-        let client = build_client(&target, socks5.as_deref(), timeout);
-        Self {
+    fn new(
+        target: Target,
+        socks5: Option<String>,
+        ecs: Option<IpAddr>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let client = build_client(&target, socks5.as_deref(), timeout)?;
+        Ok(Self {
             target,
             socks5,
             ecs,
@@ -169,14 +174,20 @@ impl Upstream {
             probe_ms: Default::default(),
             probe_at: Default::default(),
             probe_ok: Default::default(),
-        }
+        })
     }
 
     /// Drop all pooled connections (called after sleep / network change).
+    ///
+    /// On a rebuild failure the previous client is kept: it still carries the
+    /// proxy and the pinned address, so it is strictly safer than a fresh
+    /// unproxied one.
     pub fn reset(&self) {
         if matches!(self.target, Target::Doh { .. }) {
-            let client = build_client(&self.target, self.socks5.as_deref(), self.timeout);
-            self.client.store(Arc::new(client));
+            match build_client(&self.target, self.socks5.as_deref(), self.timeout) {
+                Ok(c) => self.client.store(Arc::new(c)),
+                Err(e) => crate::log_warn!("{e}; keeping the previous client"),
+            }
         }
     }
 
@@ -305,7 +316,19 @@ impl Upstream {
     }
 }
 
-fn build_client(target: &Target, socks5: Option<&str>, timeout: Duration) -> reqwest::Client {
+/// Build the HTTP client for a DoH member.
+///
+/// Returns `Err` rather than degrading. A DoH upstream with a broken `socks5`
+/// value used to fall through to a plain client — no proxy, no pinned address —
+/// which silently sends DNS queries straight out of the machine. That is a
+/// fail-open path, and a resolver must fail closed: refusing to build the
+/// member is visible in the log and in the upstream panel, whereas a quiet
+/// direct connection is not.
+fn build_client(
+    target: &Target,
+    socks5: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout)
@@ -319,12 +342,12 @@ fn build_client(target: &Target, socks5: Option<&str>, timeout: Duration) -> req
     if let Some(s5) = socks5 {
         if !s5.is_empty() {
             // socks5h: let the proxy resolve, avoids a resolver loop on this host.
-            if let Ok(p) = reqwest::Proxy::all(format!("socks5h://{s5}")) {
-                b = b.proxy(p);
-            }
+            let p = reqwest::Proxy::all(format!("socks5h://{s5}"))
+                .map_err(|e| format!("bad socks5 {s5:?}: {e}"))?;
+            b = b.proxy(p);
         }
     }
-    b.build().unwrap_or_else(|_| reqwest::Client::new())
+    b.build().map_err(|e| format!("build doh client: {e}"))
 }
 
 async fn udp_exchange(addr: SocketAddr, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
@@ -466,7 +489,11 @@ impl Group {
         let mut members = Vec::new();
         for a in &cfg.addrs {
             let target = parse_target(a)?;
-            members.push(Arc::new(Upstream::new(target, socks5.clone(), ecs, timeout)));
+            // Propagate, do not swallow: a member whose client cannot be built
+            // must be reported, not silently replaced by a direct connection.
+            let up = Upstream::new(target, socks5.clone(), ecs, timeout)
+                .map_err(|e| format!("upstream group {name}: {e}"))?;
+            members.push(Arc::new(up));
         }
         let concurrent = cfg.concurrent.max(1).min(members.len());
         Ok(Self { members, concurrent })
@@ -589,7 +616,8 @@ mod tests {
             None,
             None,
             Duration::from_millis(10),
-        );
+        )
+        .expect("plain udp member");
         assert_eq!(u.last_fail.load(Ordering::Relaxed), 0, "starts at never");
         u.note_fail();
         let t = u.last_fail.load(Ordering::Relaxed);
@@ -677,6 +705,26 @@ mod tests {
             addrs: vec![],
         };
         assert!(Group::from_cfg("domestic", &cfg).is_err());
+    }
+
+    /// The fail-closed guarantee: a proxy string that cannot be turned into a
+    /// proxy must abort the build, not quietly produce a client that dials out
+    /// directly. Before this, `if let Ok(p)` swallowed the error and the final
+    /// `unwrap_or_else(|_| Client::new())` handed back an unproxied client.
+    #[test]
+    fn a_broken_socks5_fails_the_build_instead_of_going_direct() {
+        let cfg = GroupCfg {
+            concurrent: 1,
+            timeout_ms: 1000,
+            socks5: "127.0.0.1:notaport".into(),
+            ecs: String::new(),
+            addrs: vec!["https://8.8.8.8/dns-query".into()],
+        };
+        let err = match Group::from_cfg("foreign", &cfg) {
+            Ok(_) => panic!("a broken socks5 must not build a group"),
+            Err(e) => e,
+        };
+        assert!(err.contains("socks5"), "error should name the culprit: {err}");
     }
 
     /// The WebUI edits one ECS string per group; every member has to end up with

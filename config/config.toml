@@ -31,9 +31,14 @@ foreign_listen = ["127.0.0.1:3333"]
 foreign_ecs_listen = ["127.0.0.1:4444"]
 tcp_idle_secs = 60
 udp_recv_buffer = 1048576
-# 每个 UDP 监听口允许同时在途的查询数。每次查询至少占一个 socket（国内竞速是 3 个），
-# 而 launchd 服务的默认文件描述符软限制只有 256 —— 不限流时浏览器恢复几十个标签页
-# 就能把 fd 打满，报 Too many open files。满了以后 recv 循环会等待（背压），不丢包。
+# 每个 UDP 监听口允许同时在途的查询数。**这是按监听器独立计数的，不是全局预算。**
+# 本机开了 7 个 UDP 口（:53 v4/v6、7777、8888、2222、3333、4444），满载理论值是
+# 7 × 512 = 3584 个在途查询；国内竞速每个查询最多占 3 个 UDP socket，最坏情况约
+# 10.7k 个 fd，超过 plist 里的 4096 软限制。单机日常并发是个位数，实际碰不到这个
+# 上限，但别把它当成「整进程只允许 512 个」。
+# 作用：不限流时浏览器恢复几十个标签页就能把 fd 打满，报 Too many open files。
+# 满了以后 recv 循环会等待（应用层背压），但这**不等于不丢包** —— 内核 socket
+# 接收缓冲区满时仍会丢弃数据报，UDP 本身不保证送达。
 max_inflight = 512
 # 每个 TCP 监听口允许的并发连接数。
 max_conns = 256
@@ -100,7 +105,12 @@ timeout_ms = 3000
 # 安装脚本不碰它，启动时优先于这里的值。留空 = 直连（境外 DoH 会直接连不上）。
 socks5 = "127.0.0.1:7887"
 # 与 sub_config/forward_nocn.yaml 的 foreign 组逐条对齐（aliapi, concurrent 2）：
-#   1.1.1.1 + 8.8.8.8，仅此两条。原配置里没有 dns.google。
+#   1.1.1.1 + 8.8.8.8。
+# 注意：mosdns 运行时的 upstream_overrides.json 里 foreign[0] 是
+# https://dns.google/dns-query（dial 8.8.8.8），也就是「域名 URL」而非「IP URL」。
+# 两者是同一套 Google Public DNS 后端，只是 TLS SNI 不同，功能等价；
+# 这里用 IP URL 是为了省掉一次对 dns.google 的解析依赖。要完全照抄 mosdns
+# 可以改成 "https://dns.google/dns-query"，本机不需要。
 addrs = [
   "https://1.1.1.1/dns-query",
   "https://8.8.8.8/dns-query",

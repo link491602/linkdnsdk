@@ -535,8 +535,25 @@ impl Engine {
                 .ok()
                 .map(|s| s.trim().to_string())
         };
-        let socks5_ov = saved("socks5");
-        let ecs_ov = saved("ecs");
+        let socks5_ov = saved("socks5").filter(|s| match validate_socks5(s) {
+            Ok(()) => true,
+            Err(e) => {
+                // Same check the WebUI runs on save, applied on load. A
+                // hand-edited `state/socks5.txt` used to reach the client
+                // builder unchecked; with fail-closed clients that would now
+                // take the foreign group down at startup instead of quietly
+                // dialling direct. Warn and fall back to `config.toml`.
+                crate::log_warn!("ignoring state/socks5.txt: {e}");
+                false
+            }
+        });
+        let ecs_ov = saved("ecs").filter(|s| match validate_ecs(s) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log_warn!("ignoring state/ecs.txt: {e}");
+                false
+            }
+        });
         if socks5_ov.is_some() || ecs_ov.is_some() {
             crate::log_info!(
                 "group settings from state: socks5={:?} ecs={:?}",
@@ -558,8 +575,9 @@ impl Engine {
         let domestic = build_group_or_baseline("domestic", &domestic_cfg, &cfg.upstream.domestic);
         let mut foreign_cfg = tuned("foreign", &cfg.upstream.foreign);
         tune_socks5(&mut foreign_cfg);
-        // The fallback keeps socks5 (a plain string that cannot fail to parse)
-        // and drops only the address / ECS overrides that broke the build.
+        // The fallback keeps the socks5 value and drops only the address / ECS
+        // overrides that broke the build. It still fails if that socks5 cannot
+        // build a client — which is the point: no silent direct fallback.
         let mut foreign_base = cfg.upstream.foreign.clone();
         tune_socks5(&mut foreign_base);
         let foreign = build_group_or_baseline("foreign", &foreign_cfg, &foreign_base);
@@ -928,10 +946,19 @@ impl Engine {
             .as_ref()
             .map(|e| e.dnssec_ok())
             .unwrap_or(false);
+        // QCLASS belongs in the key: `example.com CH TXT` and `example.com IN
+        // TXT` are different namespaces and must never share an answer. Costs
+        // one `u16` in the hash, and IN (1) is what every real query uses.
+        let qclass = req
+            .queries()
+            .first()
+            .map(|q| u16::from(q.query_class()))
+            .unwrap_or(1);
         let key = Key {
             ns: entry.ns(),
             name: name.clone().into_boxed_str(),
             qtype: u16::from(qtype),
+            qclass,
             do_bit,
             leak: sw.leak_mode,
         };
@@ -1499,6 +1526,15 @@ impl Engine {
             Err(_) => return dnsmsg::servfail(req),
         };
         msg.set_id(req.id());
+        // Replay the caller's own question section. The cached wire carries the
+        // spelling used by whichever query populated it — the key is
+        // lower-cased — so a client that randomises case (0x20 encoding) would
+        // otherwise see a qname that does not match what it sent and drop the
+        // answer as spoofed.
+        if !req.queries().is_empty() {
+            let qs = req.queries().to_vec();
+            *msg.queries_mut() = qs;
+        }
         if hit.stale {
             dnsmsg::set_ttl_all(&mut msg, 5);
         } else {

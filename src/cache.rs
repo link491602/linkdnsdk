@@ -11,6 +11,9 @@ pub struct Key {
     pub ns: u8,
     pub name: Box<str>,
     pub qtype: u16,
+    /// QCLASS. Almost always IN (1), but a CH/HS query must never be served an
+    /// IN answer: same name and type, different namespace entirely.
+    pub qclass: u16,
     pub do_bit: bool,
     /// `leak_mode` is part of the key on purpose. The original mosdns keeps
     /// `cache_all` and `cache_all_noleak` as two separate instances so an answer
@@ -250,6 +253,11 @@ impl Cache {
                 .map
                 .iter()
                 .filter(|(_, e)| !e.fakeip)
+                // The on-disk format (DRC2) predates `qclass` and has no field
+                // for it. Every entry this resolver stores in practice is IN,
+                // so drop the theoretical CH/HS one instead of bumping the
+                // magic and discarding a warm cache on every upgrade.
+                .filter(|(k, _)| k.qclass == 1)
                 .map(|(k, e)| (k.clone(), e.wire.clone(), e.expire, e.label.clone()))
                 .collect()
         };
@@ -341,7 +349,9 @@ impl Cache {
             inner.seq += 1;
             let seq = inner.seq;
             inner.map.insert(
-                Key { ns, name: name.into_boxed_str(), qtype, do_bit, leak },
+                // Only IN entries are written (see `save`), so anything read
+                // back from disk is IN by construction.
+                Key { ns, name: name.into_boxed_str(), qtype, qclass: 1, do_bit, leak },
                 Entry {
                     wire,
                     expire,
@@ -412,7 +422,7 @@ mod tests {
     use super::*;
 
     fn key(name: &str) -> Key {
-        Key { ns: 0, name: name.into(), qtype: 1, do_bit: false, leak: true }
+        Key { ns: 0, name: name.into(), qtype: 1, qclass: 1, do_bit: false, leak: true }
     }
 
     #[test]
@@ -423,6 +433,20 @@ mod tests {
         assert!(!h.stale);
         assert_eq!(h.label, "udp://211.136.192.6:53");
         assert_eq!(h.wire, vec![1, 2, 3]);
+    }
+
+    /// `example.com CH TXT` and `example.com IN TXT` share a name and a type
+    /// but are different namespaces; the class has to be part of the key.
+    #[test]
+    fn qclass_is_part_of_the_identity() {
+        let c = Cache::new(100, 259_200);
+        let mut in_key = key("q.example");
+        in_key.qtype = 16;
+        let mut ch_key = in_key.clone();
+        ch_key.qclass = 3;
+        c.insert(in_key.clone(), vec![7], 600, false, "udp://211.136.192.6:53");
+        assert!(c.get(&ch_key).is_none(), "a CH query must not see the IN answer");
+        assert!(c.get(&in_key).is_some(), "the IN entry itself still hits");
     }
 
     #[test]

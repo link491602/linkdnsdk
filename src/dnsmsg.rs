@@ -117,8 +117,19 @@ pub fn strip_cname(msg: &mut Message, qtype: RecordType) {
     *msg.answers_mut() = kept;
 }
 
+/// Rewrite every TTL the client will act on.
+///
+/// The authority section matters as much as the answer section for negative
+/// answers: a client caches NXDOMAIN / NODATA for `min(SOA TTL, SOA MINIMUM)`
+/// (RFC 2308 §5), and it reads that from the SOA we hand back. Rewriting only
+/// the answers left every cached negative reply advertising its original SOA
+/// TTL, so the client could keep a name dead long after this cache had already
+/// revalidated it.
 pub fn set_ttl_all(msg: &mut Message, ttl: u32) {
     for r in msg.answers_mut().iter_mut() {
+        r.set_ttl(ttl);
+    }
+    for r in msg.name_servers_mut().iter_mut() {
         r.set_ttl(ttl);
     }
 }
@@ -167,8 +178,11 @@ pub fn cache_ttl(msg: &Message) -> u32 {
     if t > 0 {
         return t;
     }
+    // RFC 2308 §5: a negative answer is cacheable for `min(SOA.MINIMUM, SOA
+    // TTL)`. Taking only MINIMUM ignored the record's own TTL, which is the
+    // tighter bound for zones that publish a large MINIMUM but a short TTL.
     let soa = msg.name_servers().iter().find_map(|r| match r.data() {
-        Some(RData::SOA(s)) => Some(s.minimum()),
+        Some(RData::SOA(s)) => Some(s.minimum().min(r.ttl())),
         _ => None,
     });
     soa.unwrap_or(NEG_DEFAULT_TTL).clamp(5, NEG_MAX_TTL)
@@ -243,7 +257,7 @@ pub fn qtype_name(rt: RecordType) -> &'static str {
 mod tests {
     use super::*;
     use hickory_proto::op::{Edns, MessageType, Query};
-    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::rdata::{A, SOA};
 
     fn reply_with(n: usize) -> Message {
         let name = Name::from_ascii("example.com.").unwrap();
@@ -259,6 +273,48 @@ mod tests {
             ));
         }
         m
+    }
+
+    /// NXDOMAIN / NODATA: empty answer section, one SOA in the authority
+    /// section — the shape every negative reply from a real zone has.
+    fn negative_with_soa(soa_ttl: u32, minimum: u32) -> Message {
+        let name = Name::from_ascii("gone.example.").unwrap();
+        let mut m = Message::new();
+        m.set_id(9);
+        m.set_message_type(MessageType::Response);
+        m.set_response_code(ResponseCode::NXDomain);
+        m.add_query(Query::query(name.clone(), RecordType::A));
+        let soa = SOA::new(
+            Name::from_ascii("ns.example.").unwrap(),
+            Name::from_ascii("hostmaster.example.").unwrap(),
+            1,
+            7200,
+            900,
+            1_209_600,
+            minimum,
+        );
+        m.add_name_server(Record::from_rdata(name, soa_ttl, RData::SOA(soa)));
+        m
+    }
+
+    /// RFC 2308 §5 says `min(SOA.MINIMUM, SOA TTL)`, not "MINIMUM, always".
+    #[test]
+    fn negative_ttl_takes_the_tighter_of_soa_ttl_and_minimum() {
+        // Generous MINIMUM but a short record TTL: the TTL is the real bound.
+        assert_eq!(cache_ttl(&negative_with_soa(60, 3600)), 60);
+        // The ordinary case: MINIMUM is the tighter one.
+        assert_eq!(cache_ttl(&negative_with_soa(3600, 120)), 120);
+        // Both huge: the local ceiling still applies.
+        assert_eq!(cache_ttl(&negative_with_soa(86_400, 86_400)), NEG_MAX_TTL);
+    }
+
+    /// The client reads its negative-cache lifetime off the SOA we return, so
+    /// a hit that only rewrites the (empty) answer section tells it nothing.
+    #[test]
+    fn set_ttl_all_rewrites_the_authority_soa() {
+        let mut m = negative_with_soa(3600, 3600);
+        set_ttl_all(&mut m, 5);
+        assert_eq!(m.name_servers()[0].ttl(), 5);
     }
 
     #[test]
