@@ -247,8 +247,10 @@
   }
 
   /* ---------- stat grid ---------- */
+  /* 固定 5 列时，可下钻那一排多出第 6 张（本地空应答）会孤零零掉到第二行。
+     改成按最小宽度自适应：1240px 内容区能排下 6 张，窄屏自动折行。 */
   .statgrid {
-    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
     gap: 1px; background: var(--line);
   }
   @media (max-width: 900px) { .statgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -576,6 +578,8 @@
   .act.a-block { color: var(--bad); }
   .act.a-cache { color: var(--warn); }
   .act.a-noanswer { color: var(--warn); }
+  /* 本地空应答：不是拦截也不是上游空回，给个中性偏冷的颜色与「屏蔽」区分开。 */
+  .act.a-empty { color: var(--dim); }
   .act.a-other { color: var(--dim); }
 
   ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -1005,6 +1009,7 @@ function renderCards(s) {
     ["直连", fmt(s.realip), "", "direct"],
     ["屏蔽", fmt(s.blocked), "", "block"],
     ["无应答", fmt(s.noanswer), "", "noanswer"],
+    ["本地空应答", fmt(s.local_empty), "", "empty"],
     ["缓存条目", fmt(s.cache_size), "", "cache"]
   ];
   var plain = items.filter(function (it) { return !it[3]; });
@@ -1603,7 +1608,8 @@ function actClass(a) {
   if (a.indexOf("代理") >= 0) return "a-proxy";
   if (a.indexOf("直连") >= 0) return "a-direct";
   if (a === "无应答") return "a-noanswer";
-  if (a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0 || a.indexOf("记忆无记录") >= 0) return "a-block";
+  if (a === "记忆无记录") return "a-empty";
+  if (a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0) return "a-block";
   return "a-other";
 }
 
@@ -1669,7 +1675,7 @@ function fillList(rows, empty) {
 
 function closeList() { $("lBack").classList.remove("on"); }
 
-var KIND_TITLE = { proxy: "代理", direct: "直连", block: "屏蔽", noanswer: "无应答", cache: "缓存条目" };
+var KIND_TITLE = { proxy: "代理", direct: "直连", block: "屏蔽", noanswer: "无应答", empty: "本地空应答", cache: "缓存条目" };
 
 // 拦截类查询根本没有应答、也没有上游，摆两列破折号纯属浪费宽度。
 var COL_LABEL = {
@@ -1680,7 +1686,8 @@ var COL_ORDER = {
   proxy: ["name", "qtype", "answers", "action", "upstream", "count", "last"],
   direct: ["name", "qtype", "answers", "action", "upstream", "count", "last"],
   block: ["name", "qtype", "action", "count", "last"],
-  noanswer: ["name", "qtype", "action", "count", "last"]
+  noanswer: ["name", "qtype", "action", "count", "last"],
+  empty: ["name", "qtype", "action", "count", "last"]
 };
 
 function domainCell(r, key) {

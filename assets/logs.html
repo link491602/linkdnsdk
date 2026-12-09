@@ -420,14 +420,13 @@ var CHIPS = [
   { k: "",       label: "全部",   test: function () { return true; } },
   { k: "代理",   label: "代理",   test: function (a) { return a.indexOf("代理") >= 0; } },
   { k: "直连",   label: "直连",   test: function (a) { return a.indexOf("直连") >= 0; } },
-  { k: "屏蔽",   label: "屏蔽",   title: "含「记忆无记录」：与面板「屏蔽」卡片的归类一致",
-    test: function (a) {
-      return a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0 || a.indexOf("记忆无记录") >= 0;
-    } },
+  { k: "屏蔽",   label: "屏蔽",   test: function (a) { return a.indexOf("屏蔽") >= 0 || a.indexOf("黑名单") >= 0; } },
   { k: "缓存",   label: "缓存",   test: function (a) { return a.indexOf("缓存") >= 0; } },
   { k: "未命中", label: "未命中", title: "未命中缓存：真正走了上游解析或本地生成的查询",
     test: function (a) { return a.indexOf("缓存") < 0; } },
-  { k: "无应答", label: "无应答", test: function (a) { return a.indexOf("无应答") >= 0 || a.indexOf("上游失败") >= 0; } }
+  { k: "无应答", label: "无应答", test: function (a) { return a.indexOf("无应答") >= 0 || a.indexOf("上游失败") >= 0; } },
+  { k: "空应答", label: "本地空应答", title: "学到了「没有这个类型的记录」，本地直接回 NODATA，什么都没拦",
+    test: function (a) { return a === "记忆无记录"; } }
 ];
 
 function actionClass(a) {

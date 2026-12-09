@@ -289,6 +289,10 @@ pub struct Stats {
     /// does not silently include proxied lookups.
     pub realip_proxy: AtomicU64,
     pub noanswer: AtomicU64,
+    /// 本地「学到的没有这个类型的记录」而直接回 NODATA（动作 = 记忆无记录）。
+    /// 它不拦截任何东西，混在 `blocked` 里会让「屏蔽」虚高一个数量级，
+    /// 所以单列。计数成本与其它计数器相同：一次 relaxed fetch_add。
+    pub local_empty: AtomicU64,
     pub errors: AtomicU64,
     pub latency_ms: AtomicU64,
     pub latency_n: AtomicU64,
@@ -1108,10 +1112,10 @@ impl Engine {
             // operator wrote by hand.
             if !manual_route(marks) {
                 if has(marks, MARK_NOV4) && qtype == RecordType::A {
-                    return self.reject(&ctx, MARK_NOV4, "记忆无记录", dnsmsg::nodata(&req));
+                    return self.reject_empty(&ctx, MARK_NOV4, "记忆无记录", dnsmsg::nodata(&req));
                 }
                 if has(marks, MARK_NOV6) && qtype == RecordType::AAAA {
-                    return self.reject(&ctx, MARK_NOV6, "记忆无记录", dnsmsg::nodata(&req));
+                    return self.reject_empty(&ctx, MARK_NOV6, "记忆无记录", dnsmsg::nodata(&req));
                 }
             }
         }
@@ -1634,7 +1638,20 @@ impl Engine {
     }
 
     fn reject(&self, ctx: &Ctx, mark: u8, action: &'static str, msg: Message) -> Message {
-        self.stats.blocked.fetch_add(1, Ordering::Relaxed);
+        // 走 `stat` 而不是直接 `fetch_add`：后台 stale 刷新会重新走一遍流水线，
+        // 直接加会让计数器凭空翻倍（`record` 已经挡住了日志，计数器却没挡）。
+        self.stat(|s| &s.blocked);
+        self.reject_record(ctx, mark, action, msg)
+    }
+
+    /// 本地空应答：学到了「这个域名没有这个类型的记录」，直接回 NODATA。
+    /// 客户端拿到的是空答案，不是被拦，所以计到 `local_empty` 而不是 `blocked`。
+    fn reject_empty(&self, ctx: &Ctx, mark: u8, action: &'static str, msg: Message) -> Message {
+        self.stat(|s| &s.local_empty);
+        self.reject_record(ctx, mark, action, msg)
+    }
+
+    fn reject_record(&self, ctx: &Ctx, mark: u8, action: &'static str, msg: Message) -> Message {
         self.record(LogEntry {
             t: now_secs(),
             name: ctx.name.clone(),

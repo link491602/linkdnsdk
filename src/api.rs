@@ -362,6 +362,9 @@ fn stats_json(engine: &Arc<Engine>) -> Vec<u8> {
         "realip": s.realip.load(Ordering::Relaxed),
         "realip_proxy": s.realip_proxy.load(Ordering::Relaxed),
         "noanswer": s.noanswer.load(Ordering::Relaxed),
+        // 本地空应答（动作 = 记忆无记录）：客户端拿到 NODATA，但什么都没被拦。
+        // 以前混在 blocked 里，「屏蔽」虚高十倍以上。
+        "local_empty": s.local_empty.load(Ordering::Relaxed),
         "errors": s.errors.load(Ordering::Relaxed),
         "avg_ms": s.latency_ms.load(Ordering::Relaxed) as f64 / lat_n as f64,
         "uptime_secs": up,
@@ -466,7 +469,11 @@ fn action_kind(action: &str) -> &'static str {
         "direct"
     } else if action == "无应答" {
         "noanswer"
-    } else if action.contains("屏蔽") || action.contains("黑名单") || action.contains("记忆无记录") {
+    } else if action == "记忆无记录" {
+        // 本地空应答：学到了「没有这个类型的记录」，直接回 NODATA。
+        // 它不是拦截，别和黑名单/广告一起算进「屏蔽」。
+        "empty"
+    } else if action.contains("屏蔽") || action.contains("黑名单") {
         "block"
     } else {
         "other"
@@ -503,7 +510,7 @@ fn slow_json(engine: &Arc<Engine>, limit: usize) -> Vec<u8> {
     .into_bytes()
 }
 
-/// `GET /api/domains?kind=proxy|direct|block|noanswer|cache` — domains behind one
+/// `GET /api/domains?kind=proxy|direct|block|noanswer|empty|cache` — domains behind one
 /// of the dashboard cards, aggregated over the audit ring.
 ///
 /// The ring holds the most recent `LOG_CAP` queries, so `scanned` can be smaller
@@ -557,6 +564,7 @@ fn domains_json(engine: &Arc<Engine>, kind: &str, limit: usize) -> Vec<u8> {
         "direct" => s.realip.load(Ordering::Relaxed),
         "block" => s.blocked.load(Ordering::Relaxed),
         "noanswer" => s.noanswer.load(Ordering::Relaxed),
+        "empty" => s.local_empty.load(Ordering::Relaxed),
         "cache" => s.cache_hit.load(Ordering::Relaxed),
         _ => 0,
     };
@@ -1633,7 +1641,7 @@ mod kind_tests {
         assert_eq!(action_kind("屏蔽类型"), "block");
         assert_eq!(action_kind("广告屏蔽"), "block");
         assert_eq!(action_kind("黑名单"), "block");
-        assert_eq!(action_kind("记忆无记录"), "block");
+        assert_eq!(action_kind("记忆无记录"), "empty");
         assert_eq!(action_kind("无应答"), "noanswer");
         assert_eq!(action_kind("上游失败"), "other");
         assert_eq!(action_kind("hosts"), "other");
