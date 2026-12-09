@@ -992,6 +992,18 @@ impl Engine {
             return self.finish(&req, &ctx, out, None, MARK_DDNS);
         }
 
+        // `hosts` is an explicit local override, so it must beat the cache.
+        // It used to sit *after* this lookup, which meant a name that already
+        // had an answer cached (a FakeIP one, typically) kept serving that
+        // answer for up to the 3-day lazy window — adding a hosts line looked
+        // like it did nothing. Empty by default: one `bool` check.
+        if !rules.hosts.is_empty() {
+            if let Some(ips) = rules.hosts.get(&ctx.name) {
+                let msg = dnsmsg::response_for_hosts(&req, &qname, qtype, ips);
+                return self.finish(&req, &ctx, Outcome::new(msg, "hosts", "-"), None, 0);
+            }
+        }
+
         if sw.cache {
             if let Some(hit) = self.cache.get(&key) {
                 if hit.stale {
@@ -1003,16 +1015,6 @@ impl Engine {
                     _ => (Route::Local, 0),
                 };
                 return self.serve_hit(&req, hit, &ctx, driving);
-            }
-        }
-
-        // `hosts` is empty by default, so this is one bool check on the common
-        // path. The old `hosts_lookup` did a second `load_full` plus a `Vec`
-        // clone on every query that reached here.
-        if !rules.hosts.is_empty() {
-            if let Some(ips) = rules.hosts.get(&ctx.name) {
-                let msg = dnsmsg::response_for_hosts(&req, &qname, qtype, ips);
-                return self.finish(&req, &ctx, Outcome::new(msg, "hosts", "-"), None, 0);
             }
         }
 
