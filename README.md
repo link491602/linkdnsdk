@@ -575,6 +575,21 @@ route_learning = true     # 自学习总开关
 开关可在 WebUI 上直接切换，立即生效，**但不回写配置文件**（重启后恢复配置值）。
 若要持久化，改 `[switches]` 后重启，或调用 `POST /api/rules/reload` 之前先改配置。
 
+> **`adguard` 开关拦的不是广告。** 它加载的 `data/adguard/` 是原 mosdns 的订阅，
+> 实际内容是 **HTTPDNS 端点 + PCDN 节点** 两类（默认只启用 `httpdns` 那份 95 条）：
+>
+> - **HTTPDNS 端点**（`httpdns.*`、`dns.*`、`doh.*`、`resolver*`，约 52 条）——
+>   拦掉后 App 无法再用自带 SDK 绕过本机解析，`FakeIP` 域名路由与 DNS 层拦截才成立。
+>   拦错无害：App 回落系统 DNS，只是少一条捷径。
+> - **PCDN / P2P 节点**（`pcdn.*`、`p2p*`、`stun*`，约 30 条）—— 拦掉可避免客户端
+>   被当 CDN 用（上行被占、IP 暴露、节点质量参差）。**但这类域名有时同时是内容主源**，
+>   拦错会直接拖慢播放。
+>
+> 判据是「**拦解析入口，不拦内容源**」。B 站是现成的例子：`httpdns.bilivideo.com`
+> 该拦（它是解析入口），`mcdn.bilivideo.cn` 不该拦（`playurl` 把它当主源返回，
+> 拦掉后播放器要连试多个备份 CDN，表现为首帧卡顿）。后者已在 `rule/whitelist.txt`
+> 放行 —— 0.1.23 起白名单优先于广告规则，所以只需加一行，不必改规则集。
+
 上游的增删**会**持久化，但写在独立的 `[upstream] override_file`（默认 `state/upstreams.json`），
 `config.toml` 保持原样不被改写。该文件存在时其成员列表覆盖 `addrs`；删除它即回到 `config.toml`。
 （WebUI 的「恢复 config.toml」按钮等价于删除该文件。）
