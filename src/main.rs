@@ -40,6 +40,55 @@ pub mod logging {
     }
 
     impl Sink {
+        /// 记录「这个日志文件从什么时候开始写」的伴随文件路径。
+        fn since_path(&self) -> Option<PathBuf> {
+            if self.path.as_os_str().is_empty() {
+                return None;
+            }
+            Some(with_suffix(&self.path, ".since"))
+        }
+
+        /// 日志文件已经写了多少秒。
+        ///
+        /// 为什么不用 `metadata.modified()`：活跃日志每写一行 mtime 就刷新，
+        /// age 永远是「几秒」，`age >= 90 天` 不可能成立 —— 时间轮转等于空转，
+        /// 实际只有 32 MB 体积兜底在起作用。旧单元测试用 `utimes` 把 mtime 拨回
+        /// 100 天前才让它变绿，恰好掩盖了这个差异。
+        ///
+        /// 为什么也不用 `metadata.created()`：它在 Linux 上读的是 `statx` 的
+        /// btime，很多文件系统（尤其容器里的 overlayfs）根本不提供，此时返回
+        /// `Unsupported`；macOS 上又没法在测试里伪造 birthtime。也就是说它既
+        /// 不可移植、也不可测。所以落一个显式时间戳文件，读写都自己控制。
+        ///
+        /// 首次调用（升级上来的旧日志、没有 .since）用 birthtime 兜底，拿不到就
+        /// 以此刻为起点 —— 最多把轮转推迟一个周期，不会丢日志。
+        fn age_secs(&self, now: i64) -> i64 {
+            let sp = match self.since_path() {
+                Some(p) => p,
+                None => return 0,
+            };
+            if let Ok(t) = std::fs::read_to_string(&sp) {
+                if let Ok(v) = t.trim().parse::<i64>() {
+                    return now.saturating_sub(v);
+                }
+            }
+            let seed = std::fs::metadata(&self.path)
+                .and_then(|m| m.created())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(now);
+            let _ = std::fs::write(&sp, seed.to_string());
+            now.saturating_sub(seed)
+        }
+
+        /// 轮转之后把起点重置到此刻，新文件从零开始计时。
+        fn reset_since(&self, now: i64) {
+            if let Some(sp) = self.since_path() {
+                let _ = std::fs::write(&sp, now.to_string());
+            }
+        }
+
         /// 判断并执行轮转，返回是否真的轮转了。
         ///
         /// 只保留一代：旧文件改名为 `<name>.1`（覆盖上一代），随后重新打开空文件。
@@ -58,12 +107,7 @@ pub mod logging {
                 Ok(m) => m,
                 Err(_) => return false, // 文件还不存在，首次创建无需轮转
             };
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| now.saturating_sub(d.as_secs() as i64))
-                .unwrap_or(0);
+            let age = self.age_secs(now);
             let too_old = self.rotate_secs > 0 && age >= self.rotate_secs;
             let too_big = self.max_bytes > 0 && meta.len() >= self.max_bytes;
             if !too_old && !too_big {
@@ -76,6 +120,7 @@ pub mod logging {
                 // 宁可日志偏大也不能因为轮转把日志写丢了。
                 return false;
             }
+            self.reset_since(now);
             if self.file.is_some() {
                 self.file = open_append(&self.path);
             }
@@ -218,15 +263,12 @@ pub mod logging {
             p
         }
 
-        /// 把文件的 mtime 拨到 `secs_ago` 秒之前，模拟「三个月前写的日志」。
+        /// 模拟「这份日志已经写了 `secs_ago` 秒」。
+        ///
+        /// 年龄来自伴随文件 `<log>.since`，不是 mtime —— 活跃日志的 mtime 每次
+        /// 写入都会刷新，拿它当年龄会让时间轮转永远不触发（见 `Sink::age_secs`）。
         fn age_file(p: &Path, secs_ago: i64) {
-            let c = std::ffi::CString::new(p.as_os_str().to_str().unwrap()).unwrap();
-            let t = unix_now() - secs_ago;
-            let times = [
-                libc::timeval { tv_sec: t, tv_usec: 0 },
-                libc::timeval { tv_sec: t, tv_usec: 0 },
-            ];
-            assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
+            std::fs::write(with_suffix(p, ".since"), (unix_now() - secs_ago).to_string()).unwrap();
         }
 
         fn sink_at(p: PathBuf, rotate_days: u32, rotate_mb: u64) -> Sink {
@@ -313,6 +355,22 @@ macro_rules! log_error {
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
+    // 进程内新建文件一律 0600、目录 0700。
+    //
+    // state/ 下是完整的上网域名画像（日志、缓存、gen/*.txt 学习列表），默认
+    // umask 022 会写出 0644 —— 本机任何用户、任何以用户权限运行的进程都能直接读。
+    // 在 main 入口设一次，比在每个 open/write 处逐个设 mode 更可靠，也不会漏掉
+    // 将来新增的文件。install.sh 另有一次 chmod 兜底（rsync 复制过来的旧文件
+    // 不受 umask 影响）。
+    //
+    // `data/` 是例外：那里的规则集是给人手工维护的，所以面板写入后会显式改回
+    // 0644（见 `api::relax_data_perm`）。umask 当默认值、个别地方按需放宽，
+    // 而不是反过来 —— 漏掉一处放宽只是"读起来麻烦"，漏掉一处收紧则是隐私泄露。
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "version" || a == "--version" || a == "-v") {
         println!(
@@ -405,6 +463,23 @@ async fn run(cfg_path: PathBuf) {
         report.elapsed_ms,
         parts.join(" ")
     );
+    // 被跳过的数据文件在 rules.rs 里已经逐条 ERROR 过一次，这里再汇总一次，
+    // 让启动日志开头就有一行明确的「本次带病启动」标记，便于事后 grep。
+    if !report.skipped.is_empty() {
+        log_error!(
+            "{} rule file(s) skipped, running degraded: {}",
+            report.skipped.len(),
+            report.skipped.join(" | ")
+        );
+    }
+    // 声明了却 0 条的强制集合。这比"某个文件坏了"更严重：`geoip_cn` 为空时
+    // 所有未知域名都会被判成境外，而进程看起来完全正常。所以单独一行、单独措辞。
+    if !report.degraded.is_empty() {
+        log_error!(
+            "DEGRADED: mandatory rule set(s) empty: {} —— 分流结论不可信，请检查 data/srs/ 后重载",
+            report.degraded.join(", ")
+        );
+    }
 
     let learned = Arc::new(rules::Learned::default());
     rules::set_learn_ttl_days(cfg.learn.ttl_days);
@@ -461,32 +536,73 @@ async fn run(cfg_path: PathBuf) {
     }
 
     // ---- listeners ----
+    // 主入口（`server.listen`，即系统解析器实际指向的 :53）单独计数：
+    // 它绑不上就等于整机没有 DNS，必须拒绝启动，否则会出现「API 正常、面板能开、
+    // 但系统解析全超时」的假活状态。node_listen / 调试口绑不上只降级。
     let mut handles = Vec::new();
     let inflight = cfg.server.max_inflight.max(1);
     let conns = cfg.server.max_conns.max(1);
+    let mut main_want = 0usize;
+    let mut main_udp_ok = 0usize;
+    let mut main_tcp_ok = 0usize;
+    // 按地址族分别计数。只统计"总数不为零"是不够的：`listen` 同时配了
+    // `127.0.0.1` 和 `[::1]`，若 IPv4 被占、IPv6 绑上，总数是 1 看着正常，
+    // 但 macOS 的系统解析器指向 `127.0.0.1`，实际仍然是整机没 DNS。
+    let mut v4_want = 0usize;
+    let mut v4_ok = 0usize;
+    let mut v6_want = 0usize;
+    let mut v6_ok = 0usize;
     for spec in cfg.server.listen.iter() {
         for sa in expand_listen(spec) {
-            spawn_udp(
+            main_want += 1;
+            if sa.is_ipv4() {
+                v4_want += 1;
+            } else {
+                v6_want += 1;
+            }
+            if spawn_udp(
                 sa,
                 engine.clone(),
                 Entry::Main,
                 cfg.server.udp_recv_buffer,
                 inflight,
                 &mut handles,
-            );
-            spawn_tcp(
+            ) {
+                main_udp_ok += 1;
+                if sa.is_ipv4() {
+                    v4_ok += 1;
+                } else {
+                    v6_ok += 1;
+                }
+            }
+            if spawn_tcp(
                 sa,
                 engine.clone(),
                 Entry::Main,
                 cfg.server.tcp_idle_secs,
                 conns,
                 &mut handles,
-            );
+            ) {
+                main_tcp_ok += 1;
+            }
         }
+    }
+    for (fam, want, ok) in [("IPv4", v4_want, v4_ok), ("IPv6", v6_want, v6_ok)] {
+        if want > 0 && ok == 0 {
+            log_error!(
+                "主入口 {fam} 的 UDP 全部绑定失败（{want} 个地址，:53 是否仍被 mosdns 占用？），拒绝启动"
+            );
+            std::process::exit(4);
+        }
+    }
+    if main_tcp_ok < main_want {
+        log_error!(
+            "主入口 TCP 仅绑定 {main_tcp_ok}/{main_want} 个地址，超过 512 字节的响应可能无法送达"
+        );
     }
     for spec in cfg.server.node_listen.iter() {
         for sa in expand_listen(spec) {
-            spawn_udp(
+            let _ = spawn_udp(
                 sa,
                 engine.clone(),
                 Entry::Node,
@@ -494,7 +610,7 @@ async fn run(cfg_path: PathBuf) {
                 inflight,
                 &mut handles,
             );
-            spawn_tcp(
+            let _ = spawn_tcp(
                 sa,
                 engine.clone(),
                 Entry::Node,
@@ -507,7 +623,7 @@ async fn run(cfg_path: PathBuf) {
     // Debug port: always the foreign group. Opt-in — an empty list opens nothing.
     for spec in cfg.server.foreign_listen.iter() {
         for sa in expand_listen(spec) {
-            spawn_udp(
+            let _ = spawn_udp(
                 sa,
                 engine.clone(),
                 Entry::Foreign,
@@ -515,7 +631,7 @@ async fn run(cfg_path: PathBuf) {
                 inflight,
                 &mut handles,
             );
-            spawn_tcp(
+            let _ = spawn_tcp(
                 sa,
                 engine.clone(),
                 Entry::Foreign,
@@ -529,7 +645,7 @@ async fn run(cfg_path: PathBuf) {
     // (8.8.8.8 + China ECS). Mirrors the original mosdns `:4444`.
     for spec in cfg.server.foreign_ecs_listen.iter() {
         for sa in expand_listen(spec) {
-            spawn_udp(
+            let _ = spawn_udp(
                 sa,
                 engine.clone(),
                 Entry::ForeignEcs,
@@ -537,7 +653,7 @@ async fn run(cfg_path: PathBuf) {
                 inflight,
                 &mut handles,
             );
-            spawn_tcp(
+            let _ = spawn_tcp(
                 sa,
                 engine.clone(),
                 Entry::ForeignEcs,
@@ -608,9 +724,18 @@ async fn run(cfg_path: PathBuf) {
             .as_ref()
             .map(|g| g.members.len())
             .unwrap_or(0);
+    let degraded = {
+        let r = engine.rules.load_full();
+        r.degraded.join(",")
+    };
     log_info!(
-        "ready: {members} upstream members, cache size {}",
-        engine.cache.len()
+        "ready: {members} upstream members, cache size {}, main listeners udp {main_udp_ok}/{main_want} tcp {main_tcp_ok}/{main_want}{}",
+        engine.cache.len(),
+        if degraded.is_empty() {
+            String::new()
+        } else {
+            format!(", DEGRADED sets: {degraded}")
+        }
     );
 
     wait_for_shutdown().await;
@@ -707,14 +832,20 @@ fn spawn_udp(
     rcvbuf: usize,
     max_inflight: usize,
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
-) {
+) -> bool {
     match make_udp(sa, rcvbuf) {
         Ok(sock) => {
             log_info!("udp listening on {sa}");
             let sem = Arc::new(tokio::sync::Semaphore::new(max_inflight));
             handles.push(tokio::spawn(udp_loop(Arc::new(sock), engine, entry, sem)));
+            true
         }
-        Err(e) => log_warn!("{e}"),
+        Err(e) => {
+            // ERROR 而非 WARN：绑定失败意味着这个地址上收不到任何查询。
+            // 主入口的失败由调用方升级为「拒绝启动」，见下方 listeners 段。
+            log_error!("udp bind {sa} failed: {e}");
+            false
+        }
     }
 }
 
@@ -725,14 +856,18 @@ fn spawn_tcp(
     idle: u64,
     max_conns: usize,
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
-) {
+) -> bool {
     match make_tcp(sa) {
         Ok(listener) => {
             log_info!("tcp listening on {sa}");
             let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
             handles.push(tokio::spawn(tcp_loop(listener, engine, entry, idle, sem)));
+            true
         }
-        Err(e) => log_warn!("{e}"),
+        Err(e) => {
+            log_error!("tcp bind {sa} failed: {e}");
+            false
+        }
     }
 }
 

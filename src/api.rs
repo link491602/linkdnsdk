@@ -15,6 +15,12 @@ const LOGS_HTML: &str = include_str!("../assets/logs.html");
 /// truth lives next to the ring itself.
 const LOG_SCAN_CAP: usize = crate::engine::LOG_CAP;
 
+/// 在线更新规则集时允许的最大响应体。
+///
+/// 正常最大的 `geosite-cn.srs` 约 44 万字节，128 MB 留足了余量；再往上就不是
+/// 规则集了。这个上限挡的是"畸形 URL / 被劫持到无限流"把 root 进程内存吃光。
+const MAX_DOWNLOAD: usize = 128 * 1024 * 1024;
+
 pub async fn serve(addr: String, engine: Arc<Engine>) -> Result<(), String> {
     let listener = TcpListener::bind(&addr)
         .await
@@ -182,7 +188,7 @@ async fn route(
             ("200 OK", "application/json", cache_list_json(engine, limit))
         }
         ("GET", "/api/rules") => ("200 OK", "application/json", rules_json(engine)),
-        ("POST", "/api/rules/reload") => match reload_rules(engine) {
+        ("POST", "/api/rules/reload") => match reload_rules(engine).await {
             Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
             Err(e) => (
                 "500 Internal Server Error",
@@ -191,7 +197,7 @@ async fn route(
             ),
         },
         ("POST", "/api/rules/toggle") => match set_srs_enabled(&engine.cfg.rules, body) {
-            Ok(()) => match reload_rules(engine) {
+            Ok(()) => match reload_rules(engine).await {
                 Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
                 Err(e) => (
                     "500 Internal Server Error",
@@ -237,7 +243,7 @@ async fn route(
         ("PUT", "/api/lists") => {
             let name = qparam(query, "name").unwrap_or("");
             match write_list(&engine.cfg.rules, name, body) {
-                Ok(v) => match reload_rules(engine) {
+                Ok(v) => match reload_rules(engine).await {
                     Ok(r) => {
                         let mut o = v;
                         o["reload"] = r;
@@ -350,6 +356,12 @@ fn stats_json(engine: &Arc<Engine>) -> Vec<u8> {
     let total = s.total.load(Ordering::Relaxed);
     let up = engine.uptime().as_secs().max(1);
     let lat_n = s.latency_n.load(Ordering::Relaxed).max(1);
+    // 降级状态。`sets` 非空表示有强制集合是空的，面板要挂红条：这时
+    // 「直连 / 代理」的比例不可信，不能让人看着一张错的饼图去排查网络。
+    let (deg_sets, geoip_broken) = {
+        let r = engine.rules.load_full();
+        (r.degraded.clone(), r.geoip_cn_broken)
+    };
     let v = json!({
         "total": total,
         "qps": (total as f64 / up as f64 * 100.0).round() / 100.0,
@@ -382,6 +394,8 @@ fn stats_json(engine: &Arc<Engine>) -> Vec<u8> {
                 "count": s.by_mark[m as usize].load(Ordering::Relaxed),
             }))
             .collect::<Vec<_>>(),
+        // 降级状态。非空的 `sets` 表示有强制集合是空的。
+        "degraded": { "sets": deg_sets, "geoip_cn_broken": geoip_broken },
     });
     v.to_string().into_bytes()
 }
@@ -692,8 +706,24 @@ fn srs_sets_json(cfg: &crate::config::RulesCfg) -> Value {
 
 /// Reload every rule set and drop the cache. Shared by `/reload`, `/toggle`
 /// and `/update` so all three report identical numbers.
-fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> {
-    let (store, report) = rules::load_store(&engine.cfg.rules)?;
+/// 把一段纯 CPU / 文件 IO 的工作挪到 blocking 线程池。
+///
+/// 规则集解析（`.srs` 解压 + 建 trie）完全是同步的：单个 `geosite-cn.srs`
+/// 44 万字节就要 25–30ms。直接放在 async task 里跑会占住一个 worker，这段时间
+/// 所有 DNS 查询都排队 —— 而"重载规则"恰恰是用户最可能在看面板、同时在刷网页的时刻。
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("blocking task failed: {e}"))?
+}
+
+async fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> {
+    let cfg = engine.cfg.rules.clone();
+    let (store, report) = blocking(move || rules::load_store(&cfg)).await?;
     let n = store.stats.len();
     engine.rules.store(Arc::new(store));
     // Answers already in the cache were produced by the old rules; without this
@@ -704,7 +734,14 @@ fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> {
         "rules reloaded: {n} sets in {}ms, {flushed} cache entries dropped",
         report.elapsed_ms
     );
-    Ok(json!({"reloaded": n, "elapsed_ms": report.elapsed_ms, "flushed": flushed}))
+    if !report.degraded.is_empty() {
+        crate::log_error!(
+            "reload 后仍处于降级状态，空集合: {}",
+            report.degraded.join(", ")
+        );
+    }
+    Ok(json!({"reloaded": n, "elapsed_ms": report.elapsed_ms, "flushed": flushed,
+              "degraded": report.degraded}))
 }
 
 /// `POST /api/rules/toggle` — `{file, name, enabled}`.
@@ -741,6 +778,8 @@ fn write_json_pretty(path: &std::path::Path, arr: &[Value]) -> Result<(), String
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, s.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    // rename 之后是新 inode，权限来自 umask；改回 0644 见 relax_data_perm 的说明。
+    relax_data_perm(path);
     Ok(())
 }
 
@@ -777,28 +816,18 @@ async fn update_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, Stri
     let socks5 = engine.socks5();
     let bytes = download(&url, &socks5).await?;
     let dir = std::path::Path::new(&cfg.dir);
-    let mut count = 0usize;
-    for rel in &files {
-        let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-        std::fs::write(&p, &bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
-        count = match p.extension().and_then(|e| e.to_str()) {
-            Some("srs") => crate::srs::load(&p).map(|d| d.rule_count()).unwrap_or(0),
-            _ => String::from_utf8_lossy(&bytes)
-                .lines()
-                .filter(|l| {
-                    let l = l.trim();
-                    !l.is_empty() && !l.starts_with('#')
-                })
-                .count(),
-        };
-    }
+    // 一次更新里可能有多个 files：全部校验通过才统一覆盖，避免半新半旧。
+    // 校验要对每个文件跑一次完整 `srs::load`，属于纯 CPU + 文件 IO，挪出 worker。
+    let count = {
+        let dir = dir.to_path_buf();
+        let files = files.clone();
+        let bytes = bytes.clone();
+        blocking(move || install_downloaded_all(&dir, &files, &bytes)).await?
+    };
     arr[idx]["rule_count"] = json!(count);
     arr[idx]["last_updated"] = json!(now_iso8601());
     write_json_pretty(&path, &arr)?;
-    let report = reload_rules(engine)?;
+    let report = reload_rules(engine).await?;
     Ok(json!({"updated": name, "rule_count": count, "reload": report}))
 }
 
@@ -941,6 +970,12 @@ impl SetForm {
             if f.starts_with('/') || f.contains("..") || f.contains('\\') {
                 return Err(format!("本地文件路径必须是 data 目录下的相对路径: {f}"));
             }
+            // 在线更新会直接覆盖目标文件。限定在 `srs/` 下，避免一次误配
+            // （或恶意请求）把手工维护的 `rule/whitelist.txt` 冲掉 ——
+            // 那是拦广告和分流的关键名单，丢了不会报错，只会静默走错线路。
+            if !f.starts_with("srs/") {
+                return Err(format!("本地文件路径必须位于 srs/ 目录下: {f}"));
+            }
         }
         let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
         if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
@@ -1000,7 +1035,7 @@ async fn edit_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String
         }
         arr.remove(idx);
         write_json_pretty(&dir.join(&orig_file), &arr)?;
-        let report = reload_rules(engine)?;
+        let report = reload_rules(engine).await?;
         crate::log_info!("srs deleted: {orig_name} ({orig_file})");
         // The local `.srs` is left on disk on purpose: deleting a 20 MB rule set
         // because someone clicked × is not something a panel should do quietly.
@@ -1074,12 +1109,12 @@ async fn edit_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String
         }
         let socks5 = engine.socks5();
         let bytes = download(&form.url, &socks5).await?;
-        for f in &form.files {
-            let p = dir.join(f);
-            if let Some(par) = p.parent() {
-                std::fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
-            }
-            std::fs::write(&p, &bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+        // 同 update_srs_set：全部校验通过才统一覆盖，坏内容一律保留原文件。
+        {
+            let dir = dir.to_path_buf();
+            let files = form.files.clone();
+            let bytes = bytes.clone();
+            blocking(move || install_downloaded_all(&dir, &files, &bytes)).await?;
         }
         rule_count = form.files.iter().map(|f| count_rules(&dir.join(f))).sum::<usize>() as u64;
         last_updated = now_iso8601();
@@ -1135,13 +1170,17 @@ async fn edit_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String
         write_json_pretty(&dir.join(&target), &arr)?;
     }
 
-    let report = reload_rules(engine)?;
+    let report = reload_rules(engine).await?;
     crate::log_info!("srs {op}: {} -> {target}", form.name);
     Ok(json!({"op": op, "name": form.name, "file": target, "rule_count": rule_count, "reload": report}))
 }
 
 /// Fetch `url`, optionally through the same socks5 the foreign group uses
 /// (GitHub raw is unreachable from the mainland without it).
+///
+/// 响应体上限 [`MAX_DOWNLOAD`]：这里跑在 root 进程里，一个畸形 URL（或者被
+/// 劫持到"无限流"的地址）足以把内存吃光。`content_length` 只是先手粗判，
+/// 服务端不给长度时靠逐块累计兜住。
 async fn download(url: &str, socks5: &str) -> Result<Vec<u8>, String> {
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
@@ -1152,12 +1191,156 @@ async fn download(url: &str, socks5: &str) -> Result<Vec<u8>, String> {
         b = b.proxy(p);
     }
     let c = b.build().map_err(|e| format!("http client: {e}"))?;
-    let r = c.get(url).send().await.map_err(|e| format!("下载失败: {e}"))?;
+    let mut r = c.get(url).send().await.map_err(|e| format!("下载失败: {e}"))?;
     let status = r.status();
     if !status.is_success() {
         return Err(format!("下载失败: HTTP {status}"));
     }
-    Ok(r.bytes().await.map_err(|e| format!("读取响应: {e}"))?.to_vec())
+    if let Some(len) = r.content_length() {
+        if len as usize > MAX_DOWNLOAD {
+            return Err(format!(
+                "下载内容过大（{len} 字节，上限 {MAX_DOWNLOAD}），已放弃"
+            ));
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| format!("读取响应: {e}"))? {
+        if out.len() + chunk.len() > MAX_DOWNLOAD {
+            return Err(format!("下载内容超过 {MAX_DOWNLOAD} 字节上限，已放弃"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// 一个已经通过校验、但还没覆盖目标文件的下载产物（落在 `<file>.new`）。
+///
+/// 分成「校验」和「落盘」两步，是为了让一次更新里的多个 `files` 具备原子性：
+/// 全部校验通过才逐个 rename。否则第一个文件已覆盖、第二个失败时，规则集会
+/// 处于半新半旧的状态，而面板只会显示一条错误。
+struct Staged {
+    tmp: std::path::PathBuf,
+    dst: std::path::PathBuf,
+    count: usize,
+}
+
+impl Staged {
+    fn commit(self) -> Result<usize, String> {
+        std::fs::rename(&self.tmp, &self.dst).map_err(|e| {
+            let _ = std::fs::remove_file(&self.tmp);
+            format!("rename {}: {e}", self.dst.display())
+        })?;
+        // 新 inode 的权限来自 umask(077)，改回 0644 见 relax_data_perm。
+        relax_data_perm(&self.dst);
+        Ok(self.count)
+    }
+
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// 把下载到的内容写到 `<p>.new` 并校验，**不碰原文件**。
+///
+/// 旧实现是下载完直接 `fs::write(目标)`，随后才去解析、失败只 `unwrap_or(0)`。
+/// 于是上游返回 502 页面、CDN 劫持页或半截文件时，好文件被永久覆盖；更糟的是
+/// `load_store` 会在下次启动时让进程 `exit(3)`，launchd 反复拉起反复退出，
+/// 整机没有解析器。
+///
+/// 返回的 [`Staged`] 要么 `commit()` 覆盖原文件，要么 `discard()` 丢掉。
+fn stage_downloaded(p: &std::path::Path, bytes: &[u8]) -> Result<Staged, String> {
+    if bytes.is_empty() {
+        return Err("下载内容为空，已保留原文件".into());
+    }
+    let is_srs = p.extension().and_then(|e| e.to_str()) == Some("srs");
+    // 文本清单的粗判：错误页几乎都是 HTML，先花 512 字节排掉。
+    if !is_srs {
+        let head = &bytes[..bytes.len().min(512)];
+        let low = String::from_utf8_lossy(head).to_ascii_lowercase();
+        if low.contains("<html") || low.contains("<!doctype") {
+            return Err("下载内容看起来是 HTML 错误页，已保留原文件".into());
+        }
+    }
+    let mut tmp_os = p.as_os_str().to_os_string();
+    tmp_os.push(".new");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+
+    let count = if is_srs {
+        match crate::srs::load(&tmp) {
+            Ok(d) => d.rule_count(),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("下载的 .srs 无法解析（已保留原文件）: {e}"));
+            }
+        }
+    } else {
+        // 区分「读不出」和「读出来是空的」：前者多半是编码问题，笼统报
+        // 「没有有效条目」会把人引向错误方向。
+        let text = match std::fs::read_to_string(&tmp) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("下载的清单不是有效 UTF-8 文本（已保留原文件）: {e}"));
+            }
+        };
+        let n = text
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                !l.is_empty() && !l.starts_with('#')
+            })
+            .count();
+        if n == 0 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("下载的清单没有任何有效条目，已保留原文件".into());
+        }
+        n
+    };
+
+    Ok(Staged {
+        tmp,
+        dst: p.to_path_buf(),
+        count,
+    })
+}
+
+/// 单文件版本：校验通过就立刻覆盖。生产路径统一走 `install_downloaded_all`
+/// （多文件要原子），这里只给单元测试用，省得每个用例都写一遍 stage + commit。
+#[cfg(test)]
+fn install_downloaded(p: &std::path::Path, bytes: &[u8]) -> Result<usize, String> {
+    stage_downloaded(p, bytes)?.commit()
+}
+
+/// 一次更新里可能有多个 `files`。先把它们**全部**校验到临时文件，全部通过
+/// 再逐个 rename —— 任何一个失败都会丢弃全部临时文件，原文件一个字节不动。
+fn install_downloaded_all(dir: &std::path::Path, files: &[String], bytes: &[u8]) -> Result<usize, String> {
+    let mut staged = Vec::new();
+    for rel in files {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            relax_data_dir(parent);
+        }
+        match stage_downloaded(&p, bytes) {
+            Ok(s) => staged.push(s),
+            Err(e) => {
+                for s in staged {
+                    s.discard();
+                }
+                return Err(e);
+            }
+        }
+    }
+    // 到这里每个文件都已成功写入同目录的 `.new`，rename 只是换名字。同一目录内
+    // rename 是原子的，且能写 `.new` 就说明目录可写，所以这一步失败的概率可以
+    // 忽略；真失败时前面已 rename 的会留下，但不会出现「半截文件」——要么是旧
+    // 内容，要么是完整的新内容。
+    let mut total = 0usize;
+    for s in staged {
+        total += s.commit()?;
+    }
+    Ok(total)
 }
 
 /// Local ISO-8601 with the machine's offset, matching what mosdns wrote.
@@ -1223,6 +1406,27 @@ fn read_list(cfg: &crate::config::RulesCfg, name: &str) -> Result<Value, String>
 
 /// `PUT /api/lists?name=whitelist` — body is the new text. A timestamped
 /// `.bak` copy is left next to the original so a bad paste can be undone.
+/// 把 `data/` 下文件的权限显式设回 `0644`。
+///
+/// `main` 里的 `umask(0o077)` 是给 `state/` 准备的（缓存、学习列表、日志里有真实
+/// 浏览记录），但 umask 是**进程级**的：面板写 `data/` 时新建的 inode 也会变成
+/// `0600`。`data/srs/*.json` 和在线更新的 `.srs` 都走「tmp + rename」，必然是新建
+/// inode，于是点一次「更新」用户就得 `sudo` 才能 `cat` —— 而这个项目的工作流恰恰
+/// 依赖手工查看这些文件。所以写完显式改回来。
+///
+/// 失败只忽略：权限收不回来不该让一次成功的更新报错。
+fn relax_data_perm(p: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644));
+}
+
+/// 同上，但针对目录：`create_dir_all` 建出来的子目录也受 umask 影响，会变成
+/// `0700`，于是 `data/srs/sub/` 用户自己都 `ls` 不了。
+fn relax_data_dir(p: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+}
+
 fn write_list(cfg: &crate::config::RulesCfg, name: &str, body: &[u8]) -> Result<Value, String> {
     let p = list_path(cfg, name).ok_or_else(|| format!("未知名单: {name}"))?;
     let text = String::from_utf8(body.to_vec()).map_err(|_| "内容不是合法 UTF-8".to_string())?;
@@ -1232,6 +1436,8 @@ fn write_list(cfg: &crate::config::RulesCfg, name: &str, body: &[u8]) -> Result<
         let _ = std::fs::copy(&p, &bak);
     }
     std::fs::write(&p, text.as_bytes()).map_err(|e| format!("write {}: {e}", p.display()))?;
+    // 文件已存在时 `fs::write` 只截断、mode 不变；只有新建才受 umask 影响。
+    relax_data_perm(&p);
     Ok(json!({"name": name, "lines": count_lines(&text), "path": p.display().to_string()}))
 }
 
@@ -1648,5 +1854,147 @@ mod kind_tests {
         // "代理" must win over "直连" only when it is really there — the label
         // "代理(真实IP)" contains neither 直连 nor 缓存, so order is unambiguous.
         assert_eq!(action_kind(""), "other");
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::install_downloaded;
+
+    /// 坏内容绝不能覆盖能用的那份 —— 这是"下次启动 exit(3) → 整机没 DNS"的源头。
+    #[test]
+    fn install_downloaded_keeps_original_on_bad_content() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-dl-txt-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("whitelist.txt");
+        let good = "domain:keep.example\n";
+        std::fs::write(&p, good).unwrap();
+
+        assert!(install_downloaded(&p, b"").is_err(), "空内容应拒绝");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), good);
+
+        assert!(
+            install_downloaded(&p, b"<html><body>502 Bad Gateway</body></html>").is_err(),
+            "HTML 错误页应拒绝"
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), good);
+
+        assert!(
+            install_downloaded(&p, b"# only comments\n\n").is_err(),
+            "零有效条目应拒绝"
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), good);
+
+        // 合法内容才覆盖，并返回有效行数。
+        let n = install_downloaded(&p, b"domain:a.example\ndomain:b.example\n").unwrap();
+        assert_eq!(n, 2);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("a.example"));
+        assert!(
+            !dir.join("whitelist.txt.new").exists(),
+            "成功路径不该留下临时文件"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 损坏的 `.srs` 同样保留原文件，且清理掉临时文件。
+    #[test]
+    fn install_downloaded_rejects_broken_srs() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-dl-srs-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("geosite-cn.srs");
+        std::fs::write(&p, b"ORIGINAL-CONTENT").unwrap();
+
+        let e = install_downloaded(&p, b"<html>502</html>").unwrap_err();
+        assert!(e.contains("无法解析"), "错误信息应说明是解析失败: {e}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "ORIGINAL-CONTENT",
+            "原文件必须原封不动"
+        );
+        assert!(
+            !dir.join("geosite-cn.srs.new").exists(),
+            "失败路径应清理临时文件"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod batch_download_tests {
+    use super::install_downloaded_all;
+
+    /// 一次更新涉及多个 files 时，任何一个失败都不能留下"半新半旧"的规则集。
+    ///
+    /// 构造：第二个文件的临时路径被占成目录（`fs::write` 会失败），第一个本来
+    /// 可以成功。期望是第一个也被丢弃、两个原文件都保持原样。
+    #[test]
+    fn batch_install_discards_everything_when_one_file_fails() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-batch-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"ORIG-A").unwrap();
+        std::fs::write(dir.join("b.txt"), b"ORIG-B").unwrap();
+        // 占位成目录，让第二个文件的 `.new` 写不进去
+        std::fs::create_dir_all(dir.join("b.txt.new")).unwrap();
+
+        let files = vec!["a.txt".to_string(), "b.txt".to_string()];
+        let e = install_downloaded_all(&dir, &files, b"domain:x.example\n").unwrap_err();
+        assert!(!e.is_empty(), "应返回具体错误");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "ORIG-A",
+            "第一个文件不该被覆盖"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "ORIG-B",
+            "第二个文件不该被覆盖"
+        );
+        assert!(
+            !dir.join("a.txt.new").exists(),
+            "失败时应丢弃已 staged 的临时文件"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 全部合法时才统一覆盖，并返回各文件有效行数之和。
+    #[test]
+    fn batch_install_commits_all_when_everything_is_valid() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-batch-ok-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"old-a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"old-b").unwrap();
+
+        let files = vec!["a.txt".to_string(), "b.txt".to_string()];
+        let n = install_downloaded_all(&dir, &files, b"domain:x.example\ndomain:y.example\n").unwrap();
+        assert_eq!(n, 4, "两个文件各 2 行，应累加");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "domain:x.example\ndomain:y.example\n"
+        );
+        assert!(!dir.join("a.txt.new").exists());
+        assert!(!dir.join("b.txt.new").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 落地后的文件必须是 0644：`main` 的 `umask(077)` 是给 `state/` 的，
+    /// 不该让 `data/` 里的规则文件变成只有 root 能读。
+    #[test]
+    fn installed_files_are_readable_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dnsdk-perm-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let files = vec!["a.txt".to_string()];
+        install_downloaded_all(&dir, &files, b"domain:x.example\n").unwrap();
+
+        let mode = std::fs::metadata(dir.join("a.txt")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "落地文件应是 0644，实际 {mode:o}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

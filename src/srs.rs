@@ -25,6 +25,15 @@ const MAGIC: &[u8; 3] = b"SRS";
 const PREFIX_LABEL: u8 = b'\r';
 const ROOT_LABEL: u8 = b'\n';
 
+/// 解压后的规则集大小上限。
+///
+/// 正常的 geoip-cn 解压后约 3 MB，geosite 类最大也就几十 MB。设 256 MB 是为了
+/// 挡住解压炸弹：一个几 KB 的 zlib 流能膨胀到几十 GB，把 root 进程直接 OOM 掉。
+/// 超限时返回错误而不是截断 —— 截断的规则集会让分流静默出错，比明确失败更糟。
+const MAX_PLAIN: usize = 256 * 1024 * 1024;
+/// 压缩文件本身的上限。正常最大的 geosite-cn 约 44 万字节。
+const MAX_COMPRESSED: u64 = 128 * 1024 * 1024;
+
 const ITEM_QUERY_TYPE: u8 = 0;
 const ITEM_NETWORK: u8 = 1;
 const ITEM_DOMAIN: u8 = 2;
@@ -275,12 +284,21 @@ impl<'a> Cur<'a> {
         Ok(v)
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.buf.len() {
-            return Err("srs: unexpected eof".into());
-        }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        // checked_add：n 来自 uvarint，可达 u64::MAX。用 `pos + n` 在 release
+        // （panic="abort"，未开 overflow-checks）下会回绕成一个小数，绕过越界
+        // 检查，随后切片索引 panic 直接 abort 整个进程。
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.buf.len())
+            .ok_or("srs: unexpected eof")?;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
+    }
+    /// 剩余可读字节数。用于给 `repeat n` 这类计数做上限校验。
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
     fn u64be(&mut self) -> Result<u64, String> {
         let b = self.take(8)?;
@@ -304,6 +322,15 @@ impl<'a> Cur<'a> {
     }
     fn slice_u64(&mut self) -> Result<Vec<u64>, String> {
         let n = self.uvarint()? as usize;
+        // 每个元素 8 字节。先按剩余长度限幅再 with_capacity，否则畸形文件里一个
+        // 巨大的 n 就会让 `Vec::with_capacity(n)` 当场申请 TB 级内存（abort）。
+        // 这里报错而不是静默截断：截断会解析出"看起来正常但内容错"的集合。
+        let room = self.remaining() / 8;
+        if n > room {
+            return Err(format!(
+                "srs: slice_u64 wants {n} items but only {room} fit in the remaining buffer"
+            ));
+        }
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
             v.push(self.u64be()?);
@@ -312,7 +339,8 @@ impl<'a> Cur<'a> {
     }
     fn slice_u16(&mut self) -> Result<(), String> {
         let n = self.uvarint()? as usize;
-        self.take(n * 2)?;
+        let bytes = n.checked_mul(2).ok_or("srs: u16 slice length overflow")?;
+        self.take(bytes)?;
         Ok(())
     }
     fn slice_u8(&mut self) -> Result<Vec<u8>, String> {
@@ -425,6 +453,18 @@ fn read_rule(c: &mut Cur<'_>, depth: usize, out: &mut SrsData) -> Result<(), Str
 
 pub fn load(path: &std::path::Path) -> Result<SrsData, String> {
     let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    // 先看大小再读：`read_to_end` 会把整个文件读进内存，一个几 GB 的"规则集"
+    // （或者误指向的磁盘镜像）足以把 root 进程拖垮。
+    let size = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
+    if size > MAX_COMPRESSED {
+        return Err(format!(
+            "{}: file too large ({size} bytes, limit {MAX_COMPRESSED})",
+            path.display()
+        ));
+    }
     let mut head = [0u8; 4];
     file.read_exact(&mut head)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -437,17 +477,82 @@ pub fn load(path: &std::path::Path) -> Result<SrsData, String> {
     let mut compressed = Vec::new();
     file.read_to_end(&mut compressed)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    let mut plain = Vec::with_capacity(compressed.len() * 6);
+    let mut plain = Vec::with_capacity(compressed.len().saturating_mul(6).min(MAX_PLAIN));
+    // `take` 把解压输出硬截在 MAX_PLAIN：解压炸弹（几 KB 膨胀成几十 GB）会在
+    // 到达上限时停下，而不是把内存吃光。读满即视为可疑，见下面的判断。
     flate2::read::ZlibDecoder::new(&compressed[..])
+        .take(MAX_PLAIN as u64)
         .read_to_end(&mut plain)
         .map_err(|e| format!("inflate {}: {e}", path.display()))?;
+    if plain.len() >= MAX_PLAIN {
+        return Err(format!(
+            "{}: inflated rule-set reaches the {MAX_PLAIN}-byte cap (possible zip bomb)",
+            path.display()
+        ));
+    }
 
     let mut c = Cur::new(&plain);
     let count = c.uvarint()? as usize;
+    // 每条规则至少占 2 字节（类型 + 0xFF 结束标记），所以 count 不可能超过
+    // 剩余字节数。不校验的话，一个 u64::MAX 的 count 会让外层循环空转很久。
+    if count > c.remaining() {
+        return Err(format!(
+            "{}: rule count {count} exceeds the {} bytes left in the buffer",
+            path.display(),
+            c.remaining()
+        ));
+    }
     let mut out = SrsData::default();
     for i in 0..count {
         read_rule(&mut c, 0, &mut out).map_err(|e| format!("{}: rule[{i}]: {e}", path.display()))?;
     }
     out.ips.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `take` 的越界检查不能依赖 `pos + n` 不溢出。
+    ///
+    /// 旧实现是 `self.pos + n > self.buf.len()`，n 来自 uvarint 可达 u64::MAX。
+    /// release 构建下 `panic = "abort"` 且没有开 overflow-checks，加法会回绕成
+    /// 一个小数，检查被绕过，紧接着的切片索引 panic 直接 abort 整个进程 ——
+    /// 而解析器是在 API 的 tokio task 里被调用的，等于"点一次更新就把服务打崩"。
+    #[test]
+    fn take_does_not_overflow_on_huge_len() {
+        let buf = [1u8, 2, 3];
+        let mut c = Cur::new(&buf);
+        assert!(c.take(usize::MAX).is_err(), "usize::MAX 必须报错而不是 panic");
+        assert!(c.take(3).is_ok(), "取完剩余 3 字节应当成功");
+        assert!(c.take(1).is_err(), "已到末尾，再取必须报错");
+    }
+
+    /// 畸形文件里的巨大计数不能让 `Vec::with_capacity` 直接申请 TB 级内存。
+    #[test]
+    fn slice_u64_rejects_absurd_count() {
+        // uvarint(1000) = 0xE8 0x07，后面只跟 8 个字节 —— 只够 1 个元素。
+        let mut buf = vec![0xE8, 0x07];
+        buf.extend_from_slice(&[0u8; 8]);
+        let mut c = Cur::new(&buf);
+        let e = c.slice_u64().unwrap_err();
+        assert!(
+            e.contains("only") && e.contains("1000"),
+            "应说明想要多少、能放多少：{e}"
+        );
+    }
+
+    /// 不是 srs 的文件必须明确报错，而不是解析出一堆垃圾规则。
+    #[test]
+    fn load_rejects_non_srs_file() {
+        let p = std::env::temp_dir().join(format!("dnsdk-notsrs-{}", std::process::id()));
+        std::fs::write(&p, b"<html>502 Bad Gateway</html>").unwrap();
+        let e = match load(&p) {
+            Ok(_) => panic!("非 srs 文件不应解析成功"),
+            Err(e) => e,
+        };
+        assert!(e.contains("not a sing-box rule-set"), "unexpected: {e}");
+        std::fs::remove_file(&p).ok();
+    }
 }

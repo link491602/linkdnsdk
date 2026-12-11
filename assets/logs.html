@@ -223,6 +223,10 @@
   td { padding: 7px 14px; border-bottom: 1px solid var(--line); }
   tbody tr:last-child td { border-bottom: none; }
   tbody tr:hover td { background: var(--surface-2); }
+  /* 虚拟滚动的上下占位行：高度由 JS 按「已测量行高」精确累加。
+     不能有 padding / border，否则 1px 的边框会让 5000 行累计出几十像素的偏差。 */
+  tbody tr.vpad td { padding: 0; border: 0; height: 0; }
+  tbody tr.vpad:hover td { background: none; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--mono); white-space: nowrap; }
   th.num { text-align: right; }
   td.t { color: var(--dim); font-family: var(--mono); font-size: 12.5px; white-space: nowrap; }
@@ -487,23 +491,32 @@ function copyText(s) {
   });
 }
 
-function bindCopy() {
-  Array.prototype.forEach.call($("logs").querySelectorAll(".cpybtn"), function (b) {
-    b.onclick = function () {
-      copyText(b.dataset.n).then(function () {
-        b.classList.add("done");
-        b.innerHTML = ICON_OK;
-        clearTimeout(b._t);
-        b._t = setTimeout(function () {
-          b.classList.remove("done");
-          b.innerHTML = ICON_COPY;
-        }, 1200);
-      }, function () {
-        b.classList.add("fail");
-        clearTimeout(b._t);
-        b._t = setTimeout(function () { b.classList.remove("fail"); }, 1200);
-      });
-    };
+/* 行内按钮走事件委托。虚拟滚动每次只重建窗口内的几十行，逐个绑定既浪费
+   也会让旧节点的引用失效；挂在 tbody 上一个监听器就够了。 */
+function bindRowActions() {
+  var tb = $("logs").tBodies[0];
+  if (tb._bound) return;
+  tb._bound = true;
+  tb.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest(".cpybtn, .dbg") : null;
+    if (!btn) return;
+    if (btn.classList.contains("dbg")) {
+      location.href = "/?q=" + encodeURIComponent(btn.dataset.n);
+      return;
+    }
+    copyText(btn.dataset.n).then(function () {
+      btn.classList.add("done");
+      btn.innerHTML = ICON_OK;
+      clearTimeout(btn._t);
+      btn._t = setTimeout(function () {
+        btn.classList.remove("done");
+        btn.innerHTML = ICON_COPY;
+      }, 1200);
+    }, function () {
+      btn.classList.add("fail");
+      clearTimeout(btn._t);
+      btn._t = setTimeout(function () { btn.classList.remove("fail"); }, 1200);
+    });
   });
 }
 
@@ -522,46 +535,163 @@ function highlight(text, needle) {  if (!needle) return esc(text);
   return out;
 }
 
+/* 单行模板。抽出来是因为虚拟滚动每次只渲染窗口内的几十行，
+   模板必须能在任意位置独立调用。 */
+function rowHTML(r, needle) {
+  var t = new Date(r.t * 1000);
+  var hh = p2(t.getHours()) + ":" + p2(t.getMinutes()) + ":" + p2(t.getSeconds());
+  var tags = r.tag
+    ? r.tag.split("|").filter(Boolean).map(function (x) {
+        var hi = x === r.mark_tag;
+        return '<span class="pill' + (hi ? " hi" : "") + '"' +
+          (hi ? ' title="这条决定了本次走向（' + esc(r.mark_tag) + ' 优先于其余命中集合）"' : "") +
+          ">" + esc(x) + "</span>";
+      }).join("")
+    : '<span class="dim">—</span>';
+  return "<tr>" +
+    '<td class="t">' + hh + "</td>" +
+    '<td class="host">' + highlight(r.name, needle) + "</td>" +
+    '<td class="cpy"><button class="cpybtn" type="button" data-n="' + esc(r.name) +
+      '" title="复制域名" aria-label="复制域名">' + ICON_COPY + "</button></td>" +
+    '<td class="ans">' + (r.answers ? esc(r.answers) : '<span class="dim">—</span>') + "</td>" +
+    '<td class="dim">' + esc(r.qtype) + "</td>" +
+    '<td><span class="tag ' + actionClass(r.action) + '">' + esc(r.action) + "</span></td>" +
+    '<td class="tags">' + tags + "</td>" +
+    '<td class="dim mono up" style="font-size:12.5px;white-space:nowrap">' + esc(r.upstream || "—") + "</td>" +
+    '<td class="num">' + r.ms + " ms</td>" +
+    '<td class="act"><button class="btn ghost dbg" data-n="' + esc(r.name) + '">调试</button></td>' +
+    "</tr>";
+}
+
+/* ---------------- 虚拟滚动 ----------------
+   实测（无头 Chrome，5000 行）：全量塞进 DOM 是 94735 个节点，innerHTML 只花
+   45ms，但浏览器排版要 187ms，此后每次 hover 都要在 9.5 万个节点上算样式。
+   这里只渲染视口附近的窗口，上下各放一个占位 <tr> 撑出真实总高度。
+
+   占位高度来自「已渲染行的实测行高」，不是平均值——所以窗口平移时，被移除
+   那些行的高度会精确累加进顶部占位，剩下各行的绝对偏移完全不变，滚动位置
+   不需要补偿。只有「估计值被实测值修正」时才补一次 scrollBy。 */
+var ROWS = [];          // 当前筛选后的行
+var SMALL = 300;        // 少于这么多就全量渲染，不值得引入窗口逻辑
+var OVER = 20;          // 视口上下各多渲染几行
+var MARGIN = 10;        // 视口离窗口边缘还剩这么多行就平移窗口
+
+var V = { s: 0, e: 0, h: [], pre: [0], est: 34, cal: false };
+
+function rebuildPre() {
+  var n = V.h.length, p = new Array(n + 1);
+  p[0] = 0;
+  for (var i = 0; i < n; i++) p[i + 1] = p[i] + (V.h[i] || V.est);
+  V.pre = p;
+}
+
+/* 二分：第 y 个像素落在哪一行 */
+function idxAt(y) {
+  var lo = 0, hi = V.pre.length - 1;
+  if (y <= 0) return 0;
+  if (y >= V.pre[hi]) return hi;
+  while (lo < hi) {
+    var m = (lo + hi) >> 1;
+    if (V.pre[m + 1] <= y) lo = m + 1; else hi = m;
+  }
+  return lo;
+}
+
+/* tbody 第一行的绝对 Y。表头不参与虚拟化，所以这个基准是稳定的。 */
+function tbodyTop() {
+  return $("logs").tHead.getBoundingClientRect().bottom + window.scrollY;
+}
+
+/* 量当前窗口内每行的真实高度，返回是否学到了新值 */
+function measure(s, e) {
+  var trs = $("logs").tBodies[0].children;
+  var changed = false;
+  for (var i = 0; i < e - s; i++) {
+    var tr = trs[i + 1];            // trs[0] 是顶部占位
+    if (!tr) break;
+    var h = tr.getBoundingClientRect().height;
+    if (h > 0 && Math.abs((V.h[s + i] || 0) - h) > 0.5) { V.h[s + i] = h; changed = true; }
+  }
+  return changed;
+}
+
+function paint() {
+  var tb = $("logs").tBodies[0];
+  var n = ROWS.length, s = V.s, e = V.e;
+  var needle = $("q").value.trim();
+  var out = ['<tr class="vpad"><td colspan="10" style="height:' +
+    Math.round(V.pre[s] || 0) + 'px"></td></tr>'];
+  for (var i = s; i < e; i++) out.push(rowHTML(ROWS[i], needle));
+  out.push('<tr class="vpad"><td colspan="10" style="height:' +
+    Math.round(Math.max(0, (V.pre[n] || 0) - (V.pre[e] || 0))) + 'px"></td></tr>');
+  tb.innerHTML = out.join("");
+
+  if (!measure(s, e)) return;
+  /* 首次渲染后用一个实测均值校准估计值。否则 5000 行全按 34px 估，总高度比
+     真实值少 43%（域名会折行，实测约 60px/行），滚动条长度会在浏览过程中一路
+     变化。只在 s===0 时校准：此时前缀和恒为 0，改 est 不影响已渲染位置的绝对偏移。 */
+  if (!V.cal && s === 0) {
+    var sum = 0, cnt = 0;
+    for (var k = s; k < e; k++) if (V.h[k]) { sum += V.h[k]; cnt++; }
+    if (cnt >= 5) { V.est = sum / cnt; V.cal = true; }
+  }
+  var before = V.pre[s] || 0;
+  rebuildPre();
+  var delta = (V.pre[s] || 0) - before;
+  if (Math.abs(delta) > 1) window.scrollBy(0, delta);   // 上方的估计被修正，补回位置
+  var trs = tb.children;
+  if (trs.length) {
+    trs[0].firstChild.style.height = Math.round(V.pre[s] || 0) + "px";
+    trs[trs.length - 1].firstChild.style.height =
+      Math.round(Math.max(0, (V.pre[n] || 0) - (V.pre[e] || 0))) + "px";
+  }
+}
+
+function updateWindow(force) {
+  var n = ROWS.length;
+  if (n <= SMALL) return;
+  var top = window.scrollY - tbodyTop();
+  var a = idxAt(top), b = idxAt(top + window.innerHeight);
+  var need = force || V.e <= V.s || a - MARGIN < V.s || b + MARGIN > V.e;
+  if (!need) return;
+  var s = Math.max(0, a - OVER), e = Math.min(n, b + OVER);
+  if (e - s < 40) e = Math.min(n, s + 40);
+  if (!force && s === V.s && e === V.e) return;
+  V.s = s; V.e = e;
+  paint();
+}
+
 function render() {
   var needle = $("q").value.trim();
   var test = CHIPS.filter(function (c) { return c.k === chip; })[0].test;
-  var rows = DATA.rows.filter(test);
+  /* 重建前先记下「视口顶部是第几行」。自动刷新 30 秒一次，如果每次都把人
+     顶回列表开头，正在看的位置就丢了。 */
+  var anchor = ROWS.length ? idxAt(window.scrollY - tbodyTop()) : 0;
 
-  var tb = $("logs").querySelector("tbody");
-  if (!rows.length) {
+  ROWS = DATA.rows.filter(test);
+  V.h = []; V.pre = [0]; V.s = 0; V.e = 0; V.cal = false;
+  /* 筛选后行数可能比原来少得多，锚点要夹回范围内，否则窗口会落到数据外面，
+     渲染出来只剩两个占位行。 */
+  if (anchor > ROWS.length) anchor = ROWS.length;
+
+  var tb = $("logs").tBodies[0];
+  if (!ROWS.length) {
     tb.innerHTML = '<tr><td colspan="10" class="empty">' +
       (needle || chip ? "没有匹配的记录，换个关键词或点「全部」。" : "暂无记录。") + "</td></tr>";
+  } else if (ROWS.length <= SMALL) {
+    tb.innerHTML = ROWS.map(function (r) { return rowHTML(r, needle); }).join("");
   } else {
-    tb.innerHTML = rows.map(function (r) {
-      var t = new Date(r.t * 1000);
-      var hh = p2(t.getHours()) + ":" + p2(t.getMinutes()) + ":" + p2(t.getSeconds());
-      var tags = r.tag
-        ? r.tag.split("|").filter(Boolean).map(function (x) {
-            var hi = x === r.mark_tag;
-            return '<span class="pill' + (hi ? " hi" : "") + '"' +
-              (hi ? ' title="这条决定了本次走向（' + esc(r.mark_tag) + ' 优先于其余命中集合）"' : "") +
-              ">" + esc(x) + "</span>";
-          }).join("")
-        : '<span class="dim">—</span>';
-      return "<tr>" +
-        '<td class="t">' + hh + "</td>" +
-        '<td class="host">' + highlight(r.name, needle) + "</td>" +
-        '<td class="cpy"><button class="cpybtn" type="button" data-n="' + esc(r.name) +
-          '" title="复制域名" aria-label="复制域名">' + ICON_COPY + "</button></td>" +
-        '<td class="ans">' + (r.answers ? esc(r.answers) : '<span class="dim">—</span>') + "</td>" +
-        '<td class="dim">' + esc(r.qtype) + "</td>" +
-        '<td><span class="tag ' + actionClass(r.action) + '">' + esc(r.action) + "</span></td>" +
-        '<td class="tags">' + tags + "</td>" +
-        '<td class="dim mono up" style="font-size:12.5px;white-space:nowrap">' + esc(r.upstream || "—") + "</td>" +
-        '<td class="num">' + r.ms + " ms</td>" +
-        '<td class="act"><button class="btn ghost dbg" data-n="' + esc(r.name) + '">调试</button></td>' +
-        "</tr>";
-    }).join("");
+    V.h = new Array(ROWS.length).fill(0);
+    rebuildPre();
+    V.s = Math.max(0, anchor - OVER);
+    V.e = Math.min(ROWS.length, V.s + 40 + OVER * 2);
+    paint();
+    if (anchor > 0) window.scrollTo(0, tbodyTop() + (V.pre[anchor] || 0));
+    updateWindow(false);
   }
-  bindDebug();
-  bindCopy();
+  bindRowActions();
 
-  var shown = rows.length;
+  var shown = ROWS.length;
   $("hint").innerHTML = needle || chip
     ? "匹配 <b>" + shown + "</b> 条 / 缓冲共 " + DATA.total + " 条"
     : "共 " + DATA.total + " 条，已显示最近 " + shown + " 条";
@@ -573,26 +703,30 @@ function render() {
   $("more").textContent = "显示更多（当前 " + LIMITS[limitIdx] + " 条）";
 }
 
-/* Row → the dashboard's routing debugger, so a suspicious name can be
-   inspected without retyping it. */
-function bindDebug() {
-  Array.prototype.forEach.call($("logs").querySelectorAll(".dbg"), function (b) {
-    b.onclick = function () {
-      location.href = "/?q=" + encodeURIComponent(b.dataset.n);
-    };
-  });
-}
+/* 上一发还没回来就掐掉。三种情况会叠加请求：连点刷新、搜索框连打（220ms
+   防抖挡不住快速输入）、切回前台补刷。旧响应晚到还会把新结果覆盖掉。 */
+var inflight = null;
 
 async function load() {
   var q = $("q").value.trim();
   var url = "/api/logs?limit=" + LIMITS[limitIdx] + (q ? "&q=" + encodeURIComponent(q) : "");
+  if (inflight) inflight.abort();
+  var ctl = new AbortController();
+  inflight = ctl;
+  var timedOut = false;
+  var timer = setTimeout(function () { timedOut = true; ctl.abort(); }, 8000);
   try {
-    var r = await fetch(url);
+    var r = await fetch(url, { signal: ctl.signal });
     if (!r.ok) throw new Error("HTTP " + r.status);
     DATA = await r.json();
     render();
   } catch (e) {
+    // 被新的请求取代属于正常流程，不该在界面上报错
+    if (e && e.name === "AbortError" && !timedOut) return;
     $("meta").innerHTML = '<span class="bad">连接失败</span>';
+  } finally {
+    clearTimeout(timer);
+    if (inflight === ctl) inflight = null;
   }
 }
 
@@ -631,6 +765,17 @@ document.addEventListener("keydown", function (e) {
     $("q").focus();
   }
 });
+
+/* 滚动只重算窗口范围，不重建整张表；rAF 节流，一帧最多算一次。
+   passive 让浏览器不必等这个监听器就能开始滚动。 */
+var rafPending = false;
+function onScroll() {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(function () { rafPending = false; updateWindow(false); });
+}
+window.addEventListener("scroll", onScroll, { passive: true });
+window.addEventListener("resize", function () { updateWindow(true); });
 document.addEventListener("visibilitychange", function () {
   if (!document.hidden) load();
 });

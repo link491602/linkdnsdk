@@ -68,6 +68,18 @@
   .warn { color: var(--warn); }
   .bad { color: var(--bad); }
 
+  /* 降级红条：强制规则集为空时挂在页面最上方。用 --bad 描边而不是整块填色，
+     避免盖住下面的面板、也避免在暗色下刺眼。 */
+  .degbar {
+    margin: 0 0 14px; padding: 11px 14px; border-radius: 10px;
+    border: 1px solid var(--bad);
+    background: var(--surface-2); /* 不支持 color-mix 的浏览器退回中性底色 */
+    background: color-mix(in srgb, var(--bad) 10%, transparent);
+    color: var(--text); font-size: 13.5px; line-height: 1.65;
+  }
+  .degbar b { color: var(--bad); }
+  .degbar code { font-family: var(--mono); font-size: 12.5px; }
+
   /* ---------- header ---------- */
   header {
     position: sticky; top: 0; z-index: 20;
@@ -677,6 +689,7 @@
 </header>
 
 <main>
+  <div id="degBar" class="degbar" hidden></div>
   <nav class="tabs" role="tablist">
     <button class="tab on" data-tab="overview" role="tab">概览</button>
     <button class="tab" data-tab="routing" role="tab">分流</button>
@@ -703,14 +716,17 @@
   <div class="pane" data-pane="routing">
   <div class="cols">
   <section class="panel g-stat">
-    <h2>分流结果统计 <span class="r">本次运行 · 按命中的集合</span></h2>
+    <h2>首次解析结果分布 <span class="r">本次运行 · 仅统计真正去问上游的查询</span></h2>
     <div class="pie-wrap">
       <div class="pie-box">
-        <svg id="pie" viewBox="0 0 120 120" width="152" height="152" aria-label="分流结果饼图"></svg>
-        <div class="pie-total"><b id="pieTotal">0</b><span>总计</span></div>
+        <svg id="pie" viewBox="0 0 120 120" width="152" height="152" aria-label="首次解析结果分布饼图"></svg>
+        <div class="pie-total"><b id="pieTotal">0</b><span>首次解析</span></div>
       </div>
       <div class="pie-list" id="pieList"></div>
     </div>
+    <!-- 口径说明：缓存命中、黑名单/广告拦截、无应答都不经过 finish()，
+         不累加 by_mark。不写清楚的话，这里的总计会明显小于上方「总查询」卡片。 -->
+    <div class="dim" id="pieNote" style="font-size:12.5px;line-height:1.6;padding:2px 4px 0"></div>
   </section>
 
   <section class="panel g-srs">
@@ -949,11 +965,26 @@ var SWITCHES = [
 ];
 
 async function getJSON(url, opt) {
-  var r = await fetch(url, opt);
-  var body = null;
-  try { body = await r.json(); } catch (e) {}
-  if (!r.ok) throw new Error((body && body.error) || (url + " -> " + r.status));
-  return body;
+  /* 只给 GET 加超时。轮询是每 30 秒一次，某次请求卡住不返回时下一次会叠上来，
+     连着几次就把浏览器的连接占满，页面表现为「数字不动了」。写操作刻意不设
+     超时：abort 只中断客户端的等待，服务端那边已经执行完了，这时候报失败
+     反而误导——用户会以为没生效，然后再点一次。 */
+  var isGet = !opt || !opt.method || opt.method === "GET";
+  var ctl = null, timer = null;
+  if (isGet && !(opt && opt.signal)) {
+    ctl = new AbortController();
+    timer = setTimeout(function () { ctl.abort(); }, 8000);
+    opt = Object.assign({}, opt, { signal: ctl.signal });
+  }
+  try {
+    var r = await fetch(url, opt);
+    var body = null;
+    try { body = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error((body && body.error) || (url + " -> " + r.status));
+    return body;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 async function postJSON(url, payload) {
   return getJSON(url, {
@@ -1551,10 +1582,23 @@ $("listSave").onclick = async function () {
 };
 
 /* --- routing pie: one arc per winning mark --- */
-function renderPie(rows) {
-  rows = (rows || []).filter(function (r) { return r.count > 0; })
+/* 饼图只覆盖「首次解析并真正去问上游」的查询。
+   缓存命中（serve_hit）、黑名单/广告/类型屏蔽（reject）、无应答（reject_empty）
+   都不经过 Engine::finish()，因此不累加 by_mark。这三类在 total 里但不在饼图里，
+   必须在下面显式写出来，否则读者会以为统计坏了（6828 vs 801 这种落差）。 */
+function renderPie(s) {
+  var rows = (s.by_mark || []).filter(function (r) { return r.count > 0; })
     .sort(function (a, b) { return b.count - a.count; });
-  var total = rows.reduce(function (s, r) { return s + r.count; }, 0);
+  var total = rows.reduce(function (s2, r) { return s2 + r.count; }, 0);
+  var hit = s.cache_hit || 0, blk = s.blocked || 0, empty = s.local_empty || 0;
+  var excluded = hit + blk + empty;
+  var note = $("pieNote");
+  if (note) {
+    note.innerHTML = excluded > 0
+      ? "另有 " + fmt(excluded) + " 次未计入：缓存命中 " + fmt(hit) +
+        " · 拦截 " + fmt(blk) + " · 无应答 " + fmt(empty)
+      : "";
+  }
   var svg = $("pie");
   if (!total) {
     svg.innerHTML = '<circle cx="60" cy="60" r="50" fill="none" stroke="var(--line)" stroke-width="14"/>';
@@ -1807,13 +1851,31 @@ async function doMatch() {
   }
 }
 
+/* 强制规则集为空时挂红条。只在真的降级时出现，恢复后自动隐藏。 */
+function renderDegraded(s) {
+  var bar = $("degBar");
+  var d = s.degraded || {};
+  var sets = d.sets || [];
+  if (!sets.length) { bar.hidden = true; return; }
+  var why = d.geoip_cn_broken
+    ? "缺少 <code>geoip_cn</code> 时无法按 IP 判断归属，所有未命中域名集合的查询都会被当成境外。"
+    : "";
+  bar.innerHTML =
+    "<b>降级运行</b>：强制规则集为空 —— " +
+    sets.map(function (x) { return "<code>" + esc(x) + "</code>"; }).join("、") +
+    "。" + why +
+    "下面的「直连 / 代理」比例此时不可信。请检查 <code>data/srs/</code> 后到「分流」页重载规则。";
+  bar.hidden = false;
+}
+
 /* ---------------- polling ---------------- */
 async function pollStats() {
   try {
     var s = await getJSON("/api/stats");
     renderCards(s);
     renderSwitches(s.switches);
-    renderPie(s.by_mark);
+    renderPie(s);
+    renderDegraded(s);
   } catch (e) {
     $("dot").style.background = "var(--bad)";
     $("meta").textContent = "连接失败";

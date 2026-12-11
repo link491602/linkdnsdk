@@ -1253,7 +1253,7 @@ impl Engine {
         let (route, mark) = route_v4(marks);
         let out = match route {
             Route::Foreign => self.foreign_lookup(req, qt).await,
-            Route::Fakeip => self.fakeip_lookup(req, name, qt).await,
+            Route::Fakeip => self.fakeip_lookup(req, name, qt, true).await,
             Route::LocalLearn => self.local_lookup(req, name, qt, true).await,
             Route::Local => self.local_lookup(req, name, qt, false).await,
             Route::LocalNov6 => self.local_with_nov6(req, name, qt).await,
@@ -1328,11 +1328,12 @@ impl Engine {
             return Outcome::new(resp, "无应答", label);
         }
 
-        let (direct, cn) = {
+        let (direct, cn, geoip_broken) = {
             let rules = self.rules.load_full();
             (
                 addrs.iter().any(|ip| rules::ip_in(IpAddr::V4(*ip), &rules.direct_ip)),
                 addrs.iter().any(|ip| rules::ip_in(IpAddr::V4(*ip), &rules.geoip_cn)),
+                rules.geoip_cn_broken,
             )
         };
 
@@ -1342,8 +1343,10 @@ impl Engine {
             return Outcome::new(resp, "直连", label);
         }
 
-        self.learn(Kind::Fakeip, name);
-        self.fakeip_lookup(req, name, qt).await
+        // 降级：`geoip_cn` 为空时 `cn` 恒为 false，这里判"境外"是没有依据的。
+        // 仍然给 FakeIP（否则未知域名会退回真实 IP，境外站点可能直接连不上），
+        // 但不学习——避免把"代理"这个错误结论固化 7 天。
+        self.fakeip_lookup(req, name, qt, !geoip_broken).await
     }
 
     async fn path_v6(
@@ -1357,7 +1360,7 @@ impl Engine {
         let (route, mark) = route_v6(marks);
         let out = match route {
             Route::Foreign => self.foreign_lookup(req, qt).await,
-            Route::Fakeip => self.fakeip_lookup(req, name, qt).await,
+            Route::Fakeip => self.fakeip_lookup(req, name, qt, true).await,
             Route::LocalLearn => self.local_lookup(req, name, qt, true).await,
             Route::Local => self.local_lookup(req, name, qt, false).await,
             Route::LocalNov6 => self.local_with_nov6(req, name, qt).await,
@@ -1425,11 +1428,12 @@ impl Engine {
             return Outcome::new(dnsmsg::nodata(req), "无应答", label);
         }
 
-        let (direct, cn) = {
+        let (direct, cn, geoip_broken) = {
             let rules = self.rules.load_full();
             (
                 addrs.iter().any(|ip| rules::ip_in(IpAddr::V6(*ip), &rules.direct_ip)),
                 addrs.iter().any(|ip| rules::ip_in(IpAddr::V6(*ip), &rules.geoip_cn)),
+                rules.geoip_cn_broken,
             )
         };
 
@@ -1438,8 +1442,8 @@ impl Engine {
             self.stat(|s| &s.realip);
             return Outcome::new(resp, "直连", label);
         }
-        self.learn(Kind::Fakeip, name);
-        self.fakeip_lookup(req, name, qt).await
+        // 同 v4：降级时不学习，理由见 `fakeip_lookup`。
+        self.fakeip_lookup(req, name, qt, !geoip_broken).await
     }
 
     async fn path_other(
@@ -1558,7 +1562,18 @@ impl Engine {
         }
     }
 
-    async fn fakeip_lookup(self: &Arc<Self>, req: &Message, name: &str, _qt: RecordType) -> Outcome {
+    /// `learn` 为 `false` 时只取 FakeIP、不写学习列表。
+    ///
+    /// 唯一的用途是 `geoip_cn` 为空（降级）时的 `classify_unknown_*`：这时无法按
+    /// IP 判断归属，照常学习会把这个错误结论写进 7 天有效的持久列表，等 `geoip_cn`
+    /// 修好之后还要继续错一周。
+    async fn fakeip_lookup(
+        self: &Arc<Self>,
+        req: &Message,
+        name: &str,
+        _qt: RecordType,
+        learn: bool,
+    ) -> Outcome {
         match self.fakeip.load_full().query(req).await {
             Ok((mut resp, label)) => {
                 if !dnsmsg::usable(&resp) {
@@ -1566,7 +1581,9 @@ impl Engine {
                     return Outcome::bad_rcode(resp, label);
                 }
                 dnsmsg::set_ttl_all(&mut resp, 5);
-                self.learn(Kind::Fakeip, name);
+                if learn {
+                    self.learn(Kind::Fakeip, name);
+                }
                 self.stat(|s| &s.fakeip);
                 Outcome::fakeip(resp, label)
             }

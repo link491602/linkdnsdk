@@ -256,6 +256,15 @@ pub struct RuleStore {
     pub geoip_cn: IpRanges,
     pub hosts: HashMap<String, Vec<IpAddr>>,
     pub stats: Vec<(&'static str, usize)>,
+    /// 在 `config` 里声明了、却加载出 0 条的强制集合。
+    ///
+    /// 非空表示进程处于**降级**状态：能解析、面板能开，但分流结论不可信。
+    /// 之所以不 fail-fast 退出，是因为 `exit` 会让 launchd 反复拉起反复退出，
+    /// 整机没有解析器——比"结论错但能用"更糟。见 [`load_store`] 顶部说明。
+    pub degraded: Vec<&'static str>,
+    /// `geoip_cn` 声明了却是空的。单列一个 bool 是因为它出现在
+    /// `classify_unknown_v4` / `path_v6` 的热路径上，不能每查一次都去扫 `degraded`。
+    pub geoip_cn_broken: bool,
 }
 
 impl RuleStore {
@@ -485,6 +494,8 @@ impl Builder {
             geoip_cn: IpRanges::default(),
             hosts: HashMap::new(),
             stats: self.stats,
+            degraded: Vec::new(),
+            geoip_cn_broken: false,
         }
     }
 }
@@ -694,13 +705,38 @@ fn srs_mark(ty: &str) -> Option<u8> {
 
 pub struct LoadReport {
     pub entries: Vec<(&'static str, usize)>,
+    /// 加载失败但被跳过的**数据文件**，每项是 `path: error`。
+    ///
+    /// 非空时进程仍然启动。理由见 [`load_store`] 顶部关于"配置错 vs 数据错"的说明。
+    pub skipped: Vec<String>,
+    /// 声明了但加载出 0 条的强制集合（`geosite_cn` / `geosite_nocn` / `geoip_cn`）。
+    /// 非空时进程仍启动，但处于降级状态。
+    pub degraded: Vec<&'static str>,
     pub elapsed_ms: u128,
 }
 
+/// 加载全部规则。
+///
+/// 错误分两类，处理方式不同：
+///
+/// - **配置错**（`config.toml`、`srs/*.json` 描述符读不出/解析不了）：直接返回 `Err`，
+///   由 `main` 退出。这类错误是人为改动引入的，fail-fast 才能让问题立刻暴露。
+/// - **数据错**（某个 `.srs` / 文本列表损坏、下载被截断、解压失败）：记 `ERROR`、
+///   跳过该文件、继续启动。DNS 服务"少一个规则集"远好于"完全不起"——后者会让
+///   launchd 反复拉起、反复退出，整机没有解析器，只能进系统手动恢复。
+///
+/// 被跳过的文件汇总在 [`LoadReport::skipped`]，由 `main` 在启动日志里再报一次。
+///
+/// 跳过之后，`geosite_cn` / `geosite_nocn` / `geoip_cn` 这类**声明了却变成 0 条**的
+/// 强制集合会被记进 [`LoadReport::degraded`]。降级不等于可以忽略：`geoip_cn` 为空时
+/// `classify_unknown_*` 里 `ip_in` 恒为 false，所有"未命中任何域名集合"的查询都会
+/// 被判成境外——所以引擎会在这种状态下停止学习 `Fakeip`（见 `fakeip_lookup` 的
+/// `learn` 参数），避免把错误结论写进 7 天有效的持久列表。
 pub fn load_store(cfg: &crate::config::RulesCfg) -> Result<(RuleStore, LoadReport), String> {
     let t0 = std::time::Instant::now();
     let dir = Path::new(&cfg.dir);
     let mut b = Builder::default();
+    let mut skipped: Vec<String> = Vec::new();
 
     // ---- domain_mapper rule order (mark ids are fixed by the legacy config).
     b.add_list("blocklist", dir, &cfg.txt_blocklist, MARK_BLOCKLIST);
@@ -726,25 +762,56 @@ pub fn load_store(cfg: &crate::config::RulesCfg) -> Result<(RuleStore, LoadRepor
 
     // ---- srs-backed lists (13/14/15/16) + geoip_cn.
     let mut geoip_cn = IpRanges::default();
+    // 哪些强制集合在配置里**声明过**。只有声明过、结果却是 0 条才算降级；
+    // 压根没配（例如用户自愿不要 geoip_cn）是正常配置，不该报警。
+    let mut declared: Vec<&'static str> = Vec::new();
     if cfg.srs_config.is_empty() {
-        let feed = |b: &mut Builder, files: &Vec<String>, mark: u8, label: &'static str| {
+        // 老格式（直接列文件、没有 srs/*.json 描述符）。同样要记录被跳过的文件，
+        // 否则这条路径上坏文件会静默变成「0 条规则」，和上面 srs_config 分支不一致。
+        fn feed(
+            b: &mut Builder,
+            skipped: &mut Vec<String>,
+            dir: &Path,
+            files: &[String],
+            mark: u8,
+            label: &'static str,
+        ) {
             let mut n = 0;
             for f in files {
                 let p = dir.join(f);
                 if p.extension().and_then(|e| e.to_str()) == Some("srs") {
-                    n += b.add_srs_file(&p, mark).unwrap_or(0);
+                    match b.add_srs_file(&p, mark) {
+                        Ok(c) => n += c,
+                        Err(e) => {
+                            crate::log_error!("srs 加载失败，已跳过 {}: {e}", p.display());
+                            skipped.push(format!("{}: {e}", p.display()));
+                        }
+                    }
                 } else {
                     n += b.add_text_file(&p, mark);
                 }
             }
             b.stats.push((label, n));
-        };
-        feed(&mut b, &cfg.srs_cuscn, MARK_CUSCN, "cuscn");
-        feed(&mut b, &cfg.srs_geosite_nocn, MARK_GEOSITE_NOCN, "geosite_nocn");
-        feed(&mut b, &cfg.srs_cusnocn, MARK_CUSNOCN, "cusnocn");
-        feed(&mut b, &cfg.srs_geosite_cn, MARK_GEOSITE_CN, "geosite_cn");
+        }
+        feed(&mut b, &mut skipped, dir, &cfg.srs_cuscn, MARK_CUSCN, "cuscn");
+        feed(&mut b, &mut skipped, dir, &cfg.srs_geosite_nocn, MARK_GEOSITE_NOCN, "geosite_nocn");
+        feed(&mut b, &mut skipped, dir, &cfg.srs_cusnocn, MARK_CUSNOCN, "cusnocn");
+        feed(&mut b, &mut skipped, dir, &cfg.srs_geosite_cn, MARK_GEOSITE_CN, "geosite_cn");
+        if !cfg.srs_geosite_cn.is_empty() {
+            declared.push("geosite_cn");
+        }
+        if !cfg.srs_geosite_nocn.is_empty() {
+            declared.push("geosite_nocn");
+        }
+        if !cfg.srs_geoip_cn.is_empty() {
+            declared.push("geoip_cn");
+        }
         for f in &cfg.srs_geoip_cn {
-            load_srs_ips(&mut geoip_cn, &dir.join(f))?;
+            let p = dir.join(f);
+            if let Err(e) = load_srs_ips(&mut geoip_cn, &p) {
+                crate::log_error!("geoip_cn 加载失败，已跳过 {}: {e}", p.display());
+                skipped.push(format!("{}: {e}", p.display()));
+            }
         }
         b.stats.push(("geoip_cn", geoip_cn.len()));
     } else {
@@ -776,15 +843,36 @@ pub fn load_store(cfg: &crate::config::RulesCfg) -> Result<(RuleStore, LoadRepor
                     "geoipcn" => "geoip_cn",
                     _ => continue,
                 };
+                // 只要描述符里 `enabled: true` 就算"声明过"，与文件在不在无关：
+                // 文件被删掉正是需要报警的情形。
+                if matches!(label, "geosite_cn" | "geosite_nocn" | "geoip_cn")
+                    && !declared.contains(&label)
+                {
+                    declared.push(label);
+                }
                 for f in files {
                     let p = dir.join(&f);
                     if !p.exists() {
                         continue;
                     }
                     let n = if ty == "geoipcn" {
-                        load_srs_ips(&mut geoip_cn, &p)?
+                        match load_srs_ips(&mut geoip_cn, &p) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                crate::log_error!("geoip_cn 加载失败，已跳过 {}: {e}", p.display());
+                                skipped.push(format!("{}: {e}", p.display()));
+                                0
+                            }
+                        }
                     } else if p.extension().and_then(|e| e.to_str()) == Some("srs") {
-                        b.add_srs_file(&p, srs_mark(&ty).unwrap_or(0))?
+                        match b.add_srs_file(&p, srs_mark(&ty).unwrap_or(0)) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                crate::log_error!("srs 加载失败，已跳过 {}: {e}", p.display());
+                                skipped.push(format!("{}: {e}", p.display()));
+                                0
+                            }
+                        }
                     } else {
                         b.add_text_file(&p, srs_mark(&ty).unwrap_or(0))
                     };
@@ -799,20 +887,49 @@ pub fn load_store(cfg: &crate::config::RulesCfg) -> Result<(RuleStore, LoadRepor
 
     let mut direct_ip = IpRanges::default();
     for f in &cfg.txt_direct_ip {
-        load_ip_text(&mut direct_ip, &dir.join(f))?;
+        let p = dir.join(f);
+        if let Err(e) = load_ip_text(&mut direct_ip, &p) {
+            crate::log_error!("direct_ip 加载失败，已跳过 {}: {e}", p.display());
+            skipped.push(format!("{}: {e}", p.display()));
+        }
     }
     b.stats.push(("direct_ip", direct_ip.len()));
 
     let mut hosts = HashMap::new();
     for f in &cfg.txt_hosts {
-        load_hosts(&mut hosts, &dir.join(f))?;
+        let p = dir.join(f);
+        if let Err(e) = load_hosts(&mut hosts, &p) {
+            crate::log_error!("hosts 加载失败，已跳过 {}: {e}", p.display());
+            skipped.push(format!("{}: {e}", p.display()));
+        }
     }
 
     let mut store = b.finish();
     store.direct_ip = direct_ip;
     store.geoip_cn = geoip_cn;
     store.hosts = hosts;
-    let report = LoadReport { entries: store.stats.clone(), elapsed_ms: t0.elapsed().as_millis() };
+
+    // 声明过却 0 条 —— 降级。用最终统计而不是"加载时有没有报错"，因为文件缺失
+    // （`!p.exists() { continue }`）不会产生错误，但同样让集合变空。
+    for label in &declared {
+        let n = store
+            .stats
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, n)| *n)
+            .unwrap_or(0);
+        if n == 0 {
+            store.degraded.push(label);
+        }
+    }
+    store.geoip_cn_broken = store.degraded.contains(&"geoip_cn");
+
+    let report = LoadReport {
+        entries: store.stats.clone(),
+        skipped,
+        degraded: store.degraded.clone(),
+        elapsed_ms: t0.elapsed().as_millis(),
+    };
     Ok((store, report))
 }
 
@@ -1030,6 +1147,85 @@ domain:ok.example
         load_hosts(&mut m, &path).unwrap();
         assert_eq!(m.get("deny.example").map(|v| v.len()), Some(0));
         assert_eq!(m.get("keep.example").map(|v| v.len()), Some(1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 损坏的 `.srs` 必须被跳过，而不是让 `load_store` 返回 `Err`。
+    ///
+    /// 这是「配置错 fail-fast、数据错降级运行」这条原则的落地点：一次被截断的
+    /// 在线更新、一个 502 页面、一次手抖覆盖，都不该让整机失去解析器 —— 那样
+    /// launchd 会反复拉起、反复退出，用户只能进系统手动恢复。少一个规则集是
+    /// 可接受的降级，被跳过的文件会记进 `LoadReport::skipped`。
+    #[test]
+    fn broken_srs_is_skipped_not_fatal() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-badsrs-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("srs")).unwrap();
+        // 不是合法 srs：没有 SRS 魔数，srs::load 会报错。
+        std::fs::write(dir.join("srs/broken.srs"), b"<html>502 Bad Gateway</html>").unwrap();
+        std::fs::write(
+            dir.join("srs/sets.json"),
+            r#"[{"name":"x","type":"geositecn","enabled":true,"files":["srs/broken.srs"]}]"#,
+        )
+        .unwrap();
+        let cfg = crate::config::RulesCfg {
+            dir: dir.to_string_lossy().into_owned(),
+            srs_config: vec!["srs/sets.json".into()],
+            ..Default::default()
+        };
+        let got = load_store(&cfg);
+        assert!(
+            got.is_ok(),
+            "坏 .srs 不该让整个规则加载失败：{:?}",
+            got.err()
+        );
+        let (_, report) = got.unwrap();
+        assert_eq!(report.skipped.len(), 1, "应记录 1 个被跳过的文件");
+        assert!(
+            report.skipped[0].contains("broken.srs"),
+            "跳过记录应包含文件名：{:?}",
+            report.skipped
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 声明了却 0 条的强制集合必须被标成降级，并且 `geoip_cn` 要单独置位
+    /// （引擎靠这个 bool 决定降级时不学习 Fakeip）。
+    #[test]
+    fn empty_mandatory_set_is_reported_as_degraded() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-degraded-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("srs")).unwrap();
+        // 描述符里声明了 geoipcn，但文件根本不存在 —— 不产生错误，只会静默变空。
+        std::fs::write(
+            dir.join("srs/sets.json"),
+            r#"[{"name":"cn","type":"geoipcn","enabled":true,"files":["srs/missing.srs"]}]"#,
+        )
+        .unwrap();
+        let cfg = crate::config::RulesCfg {
+            dir: dir.to_string_lossy().into_owned(),
+            srs_config: vec!["srs/sets.json".into()],
+            ..Default::default()
+        };
+        let (store, report) = load_store(&cfg).expect("缺文件不该让加载失败");
+        assert_eq!(report.degraded, vec!["geoip_cn"], "应报告 geoip_cn 降级");
+        assert!(store.geoip_cn_broken, "geoip_cn_broken 必须置位");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 压根没配的集合不算降级：用户自愿不要 geoip_cn 是合法配置。
+    #[test]
+    fn undeclared_mandatory_set_is_not_degraded() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-nodecl-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::RulesCfg {
+            dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let (store, report) = load_store(&cfg).expect("空配置也要能加载");
+        assert!(report.degraded.is_empty(), "没声明就不该报降级");
+        assert!(!store.geoip_cn_broken);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

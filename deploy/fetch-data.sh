@@ -100,14 +100,38 @@ for rel, url, label in jobs:
     if parent:
         os.makedirs(parent, exist_ok=True)
     print("    %s <- %s" % (label, url))
+    # 先下到 .part 再校验，最后原子替换：
+    # curl -o 直接写目标文件，中途失败会留下 0 字节或半截的 .srs，而下一句
+    # 只要 returncode==0 就认为成功。坏文件留在数据目录里会让 dnsdk 启动时
+    # 加载规则失败，安装脚本随即回退 —— 用户看到的是"安装失败"，原因却是
+    # 一个能重试的网络抖动。
+    part = out + ".part"
+    if os.path.exists(part):
+        os.remove(part)
     r = subprocess.run(
-        ["curl", "-fsSL", "--retry", "2", "--connect-timeout", "10", "-o", out, url]
+        ["curl", "-fsSL", "--retry", "2", "--connect-timeout", "10", "-o", part, url]
     )
-    size = os.path.getsize(out) if os.path.exists(out) else 0
-    if r.returncode == 0 and size > 0:
+    size = os.path.getsize(part) if os.path.exists(part) else 0
+    good = r.returncode == 0 and size > 0
+    if good and out.endswith(".srs"):
+        with open(part, "rb") as fh:
+            good = fh.read(3) == b"SRS"
+        if not good:
+            print("       !! 不是有效的 .srs（缺少 SRS 魔数）")
+    elif good:
+        # 文本规则（adguard 的 .rules 等）同样可能被 502 页面顶掉。
+        with open(part, "rb") as fh:
+            head = fh.read(512).lower()
+        if b"<html" in head or b"<!doctype" in head:
+            good = False
+            print("       !! 下载内容看起来是 HTML 错误页")
+    if good:
+        os.replace(part, out)
         ok += 1
         print("       %d bytes" % size)
     else:
+        if os.path.exists(part):
+            os.remove(part)
         fail += 1
         print("       !! 下载失败")
 

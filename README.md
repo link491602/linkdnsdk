@@ -89,10 +89,18 @@ sudo ./deploy/install.sh
 > `/Applications/dnsdk`（`data/`、`state/gen/` 学习列表、`state/upstreams.json`
 > 上游覆盖都保留），最后装新服务。旧目录已存在且新目录也在时，脚本只清理旧服务，不动两个目录。
 
-`install.sh` 会依次：停用旧 `com.mosdns.service` → 安装二进制与配置 →
-**首次安装时自动调用 `init-data.sh` 把数据复制到 `/Applications/dnsdk/data/`** →
-装 LaunchDaemon 并启动 → 轮询日志等待就绪。
-**若 12 秒内未就绪，自动回退到 mosdns 并打印失败日志。**
+`install.sh` 分六步，**所有可能失败的写操作都在停服务之前完成**：
+
+1. 前置检查（数据目录、`:53`、plist 路径）；
+2. 准备文件（写 `config.toml`、初始化数据、落地 `dnsdk.new`、装 plist）—— **此时服务仍在跑**；
+3. 切换（`bootout` 旧的 mosdns / dnsdk → 等进程真的退出 → `mv` 二进制 → `bootstrap`）；
+4. 等就绪（`launchctl` 里有 `pid =` **且** `dig @127.0.0.1` 能应答）；
+5. 检查端口；
+6. 报结果（若规则集处于降级状态，会额外打一条 `!!` 警告，见 §13.1）。
+
+**从第 3 步起挂了 `trap ... ERR`：任何失败都会自动把 mosdns 拉回来**
+（`enable` + `bootstrap` + `kickstart`，并等到真的出现 `pid =` 才敢报成功），
+然后打印失败日志。二进制先落 `dnsdk.new` 再 `mv`，不会截断正在运行的 Mach-O。
 
 **不需要先手动停止任何东西。** 脚本内部已经处理了两件事：
 
@@ -120,6 +128,11 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.dnsdk.service.plist
 
 数据目录只在首次创建（判定依据是缺少 `data/rule/`）；已存在则原样保留，不覆盖你改过的规则。
 `state/` 也不会被清空，只有 `state/cache.dump` 会被删除（旧版本产生的错误响应可能在 TTL 内被恢复）。
+
+**权限**：进程启动时设 `umask(077)`，`state/` 下的日志、缓存、学习列表都是 `0600`
+（里面有真实浏览记录）；安装脚本另外把 `state/` 设为 `0700`、`config.toml` 设为 `0640`。
+`data/` 是给人手工维护的，所以面板写入后会显式改回 `0644` —— 点过「更新」之后
+`data/srs/*.json` 不会变成只有 root 能读。
 
 安装后的布局：
 
@@ -609,7 +622,7 @@ route_learning = true     # 自学习总开关
 | 分流去向 | 代理 / 直连 / 屏蔽 / 无应答 / 本地空应答 / 缓存条目，每张右上角有一枚陶土色圆底箭头表示可点，弹出明细表（域名、类型、应答、次数、最近一次、动作、上游，按类裁列），见 §11.4 |
 | 开关 | **7 个**，点击即切（`POST /api/switches`） |
 | 上游 | 每个成员的 总查询 / 成功 / 失败 / 平均 / **采用占比**，可直接增删；底部一行可改 **SOCKS5 与 ECS**（存 `state/*.txt`，不写 `config.toml`，重新部署不会被覆盖） |
-| 规则集 | 表格：启用开关 / 名称 / 本地文件 / 类型 / 条目数 / 上次更新 + 每行「更新 / 编辑 / 删除」，底部「＋ 添加规则集」。三个必需集合（`geosite_cn` / `geosite_nocn` / `geoip_cn`）不给删除按钮，也不能改类型 |
+| 规则集 | 表格：启用开关 / 名称 / 本地文件 / 类型 / 条目数 / 上次更新 + 每行「更新 / 编辑 / 删除」，底部「＋ 添加规则集」。三个必需集合（`geosite_cn` / `geosite_nocn` / `geoip_cn`）不给删除按钮，也不能改类型。**本地文件路径必须在 `srs/` 下**（如 `srs/geositecn.srs`）：下载会覆盖目标文件，限定目录才不至于被一个手填的 `rule/whitelist.txt` 抹掉白名单 |
 | 名单管理 | 左侧 6 个名单 + 右侧原文编辑器，保存后立即重载（每次保存前留 `.bak.<epoch>`） |
 | 分流结果统计 | 按 mark 的饼图 + 图例，与日志行的 mark 同源，所以两处永远一致 |
 | 分流调试 | 通栏。输入域名 → 命中集合 pills（**真正决定走向的那条高亮**）、v4 走向、mark 位图，附 mark 编号→标签对照 |
@@ -894,6 +907,22 @@ sudo ./deploy/install.sh        # 重启即合并进学习列表（seed 每次�
 | 去广告失效 | `grep adguard /Applications/dnsdk/state/dnsdk.log`；若报 Permission denied，确认以 root 运行 |
 | 部分站点打不开但 `dig` 看着正常 | 检查 answer 的 owner name 是否等于查询名（`dig A <域名> \| grep 'IN.*A'`）。owner 与查询名不符时解析器会丢弃该记录 —— 0.1.1 已修复，0.1.0 存在此缺陷 |
 | 学习列表异常膨胀 | 关掉 `route_learning` 开关；或检查是否有客户端在发畸形 qname（现已默认拒绝） |
+| 面板顶部出现红色「降级运行」 | 有**强制规则集**（`geosite_cn` / `geosite_nocn` / `geoip_cn`）加载出 0 条。`grep DEGRADED /Applications/dnsdk/state/dnsdk.log` 看是哪一个；检查 `data/srs/` 下文件是否还在、是否被截断，然后 `POST /api/rules/reload`。降级时进程照常服务，但「直连 / 代理」的比例不可信 |
+
+### 13.1 降级运行：为什么坏规则不退出
+
+单个 `.srs` / 文本规则损坏时，进程**记 ERROR、跳过该文件、继续启动**，而不是 `exit`。
+理由很直接：`exit` 会让 launchd 的 `KeepAlive` 反复拉起、反复退出，整机没有解析器，
+只能进系统手动恢复 —— 比「少一个规则集」糟得多。所以原则是
+**配置错 fail-fast，数据错降级运行**：
+
+- 配置错（`config.toml`、`srs/*.json` 描述符读不出/解析不了）→ 直接退出，人为改动要立刻暴露；
+- 数据错（某个 `.srs` 被截断、解压失败、文本是 HTML 错误页）→ 跳过 + 降级，服务不中断。
+
+但 `geoip_cn` 为空是特殊的一档：`classify_unknown_*` 里 `ip_in` 恒为 false，
+所有「未命中任何域名集合」的查询都会被判成境外。所以这种状态下引擎**停止学习
+`Fakeip`**，避免把错误结论写进 7 天有效的持久列表（否则修好 `geoip_cn` 之后还要
+继续错一周）。面板会挂红条，`/api/stats` 的 `degraded` 字段也会如实报出来。
 
 ---
 
