@@ -9,6 +9,7 @@ mod learn;
 mod rules;
 mod srs;
 mod upstream;
+mod updater;
 mod watch;
 
 use engine::{Engine, Entry};
@@ -713,6 +714,14 @@ async fn run(cfg_path: PathBuf) {
                 e.learner.flush_if_dirty();
             }
         });
+    }
+
+    // ---- 规则集定时更新 ----
+    // 面板上的 `auto_update` / `update_interval_hours` 之前没有任何代码读它，
+    // 开关能点能存就是不生效。这里把它接上：见 `updater` 模块顶部说明。
+    {
+        let e = engine.clone();
+        tokio::spawn(async move { updater::run(e).await });
     }
 
     let members = engine.domestic.load().members.len()

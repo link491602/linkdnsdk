@@ -721,7 +721,7 @@ where
         .map_err(|e| format!("blocking task failed: {e}"))?
 }
 
-async fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> {
+pub(crate) async fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> {
     let cfg = engine.cfg.rules.clone();
     let (store, report) = blocking(move || rules::load_store(&cfg)).await?;
     let n = store.stats.len();
@@ -787,17 +787,65 @@ fn write_json_pretty(path: &std::path::Path, arr: &[Value]) -> Result<(), String
 /// configured socks5, overwrite its local file, refresh `rule_count` /
 /// `last_updated`, then reload.
 async fn update_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String> {
-    let cfg = &engine.cfg.rules;
     let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    let file = v.get("file").and_then(|x| x.as_str()).ok_or("缺少 file")?;
     let name = v.get("name").and_then(|x| x.as_str()).ok_or("缺少 name")?;
-    let path = std::path::Path::new(&cfg.dir).join(file);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {file}: {e}"))?;
-    let mut arr: Vec<Value> = serde_json::from_str(&text).map_err(|e| format!("parse {file}: {e}"))?;
-    let idx = arr
-        .iter()
-        .position(|x| x.get("name").and_then(|v| v.as_str()) == Some(name))
-        .ok_or_else(|| format!("{file} 中没有名为 {name} 的规则集"))?;
+    let file = v.get("file").and_then(|x| x.as_str());
+    let count = update_one(engine, file, name).await?;
+    let report = reload_rules(engine).await?;
+    Ok(json!({"updated": name, "rule_count": count, "reload": report}))
+}
+
+/// 找到 `name` 所在的描述文件并返回 `(路径, 解析后的数组, 下标)`。
+///
+/// `file_hint` 是面板传来的文件名，正常情况下直接用；但定时更新只拿得到
+/// 规则集名字，所以留了一条「扫 `srs_config` 找」的后路。
+fn locate_set(
+    cfg: &crate::config::RulesCfg,
+    file_hint: Option<&str>,
+    name: &str,
+) -> Result<(std::path::PathBuf, Vec<Value>, usize), String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(f) = file_hint {
+        candidates.push(f.to_string());
+    }
+    for rel in &cfg.srs_config {
+        if !candidates.iter().any(|c| c == rel) {
+            candidates.push(rel.clone());
+        }
+    }
+    let mut first_err: Option<String> = None;
+    for rel in &candidates {
+        match read_desc(cfg, rel) {
+            Ok(arr) => {
+                if let Some(idx) = arr
+                    .iter()
+                    .position(|x| x.get("name").and_then(|v| v.as_str()) == Some(name))
+                {
+                    let path = std::path::Path::new(&cfg.dir).join(rel);
+                    return Ok((path, arr, idx));
+                }
+            }
+            Err(e) => {
+                // 描述文件本身坏了：记下第一条错误，但继续找别的文件。
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| format!("没有名为 {name} 的规则集")))
+}
+
+/// 下载并落地一个规则集，**不 reload**。
+///
+/// 抽出来是因为定时更新要批量做：先全部更新完，再统一 reload 一次，
+/// 否则每更新一个集合就要重新解析全部 `.srs`（每次 25–30ms）。
+/// 成功后才写 `last_updated` —— 失败时保持旧值，下一轮还会重试。
+pub(crate) async fn update_one(
+    engine: &Arc<Engine>,
+    file_hint: Option<&str>,
+    name: &str,
+) -> Result<usize, String> {
+    let cfg = &engine.cfg.rules;
+    let (path, mut arr, idx) = locate_set(cfg, file_hint, name)?;
     let url = arr[idx].get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if url.is_empty() {
         return Err("该规则集没有 URL，无法在线更新".into());
@@ -827,8 +875,7 @@ async fn update_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, Stri
     arr[idx]["rule_count"] = json!(count);
     arr[idx]["last_updated"] = json!(now_iso8601());
     write_json_pretty(&path, &arr)?;
-    let report = reload_rules(engine).await?;
-    Ok(json!({"updated": name, "rule_count": count, "reload": report}))
+    Ok(count)
 }
 
 /// Type key → panel label → the descriptor file shipped for it.
@@ -854,7 +901,8 @@ fn srs_default_file(ty: &str) -> Option<&'static str> {
     SRS_TYPES.iter().find(|(k, _, _)| *k == ty).map(|(_, _, f)| *f)
 }
 
-fn read_desc(cfg: &crate::config::RulesCfg, rel: &str) -> Result<Vec<Value>, String> {
+/// 读一个 `srs/*.json` 描述文件。定时更新也要用，所以开放到 crate 内。
+pub(crate) fn read_desc(cfg: &crate::config::RulesCfg, rel: &str) -> Result<Vec<Value>, String> {
     let path = std::path::Path::new(&cfg.dir).join(rel);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("read {rel}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("parse {rel}: {e}"))
@@ -1344,13 +1392,21 @@ fn install_downloaded_all(dir: &std::path::Path, files: &[String], bytes: &[u8])
 }
 
 /// Local ISO-8601 with the machine's offset, matching what mosdns wrote.
-fn now_iso8601() -> String {
+pub(crate) fn now_iso8601() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0) as libc::time_t;
+        .unwrap_or(0) as i64;
+    iso8601_of(secs)
+}
+
+/// 把 unix 秒格式化成本机时区的 ISO-8601。
+///
+/// 拆出来是为了让 `updater` 的测试能造任意时刻的字符串，不用去改系统时间。
+pub(crate) fn iso8601_of(secs: i64) -> String {
+    let t = secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&secs, &mut tm) };
+    unsafe { libc::localtime_r(&t, &mut tm) };
     let off = tm.tm_gmtoff;
     let sign = if off < 0 { '-' } else { '+' };
     let a = off.abs();
