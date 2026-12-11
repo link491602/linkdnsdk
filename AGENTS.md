@@ -28,7 +28,7 @@
 
 ```bash
 cargo build --release          # 产物 target/release/dnsdk
-cargo test --release           # 80 个测试，含配置解析、截断、缓存、热点域名上限
+cargo test --release           # 86 个测试，含配置解析、截断、缓存、热点域名上限、定时更新判定
 ```
 
 改了两个内嵌页面（`assets/index.html`、`assets/logs.html`）后，除了 `cargo build` 还建议校验 JS 语法
@@ -60,6 +60,7 @@ PY
 | `src/learn.rs` | 自学习列表，原子写盘 | 中 |
 | `src/dnsmsg.rs` | 报文工具：CNAME 剥离、TTL、ECS、UDP 截断 | 中 |
 | `src/api.rs` | HTTP API + 内嵌页面路由 | 低 |
+| `src/updater.rs` | 规则集 / AdGuard 订阅的定时更新与失败退避 | 中（判定逻辑有测试） |
 | `src/watch.rs` | 网卡地址变化监听 | 低 |
 
 ## 必须知道的语义

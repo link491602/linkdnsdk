@@ -229,6 +229,15 @@ async fn route(
                 json!({"error": e}).to_string().into_bytes(),
             ),
         },
+        // AdGuard 订阅：标识字段是 id 而不是 name，所以单独一个入口。
+        ("POST", "/api/adguard") => match adguard_action(engine, body).await {
+            Ok(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
+            Err(e) => (
+                "500 Internal Server Error",
+                "application/json",
+                json!({"error": e}).to_string().into_bytes(),
+            ),
+        },
         ("GET", "/api/lists") => {
             let name = qparam(query, "name").unwrap_or("");
             match read_list(&engine.cfg.rules, name) {
@@ -666,11 +675,36 @@ fn rules_json(engine: &Arc<Engine>) -> Vec<u8> {
     json!({
         "rules": entries,
         "srs_sets": srs_sets_json(cfg),
+        "adguard_sets": adguard_sets_json(cfg),
         "learned_dir": engine.cfg.rules.learn_dir,
         "mark_tags": (1u8..=17).map(|m| json!({"mark": m, "tag": rules::mark_tag(m)})).collect::<Vec<_>>(),
     })
     .to_string()
     .into_bytes()
+}
+
+/// `data/adguard/config.json` 的条目，面板用它渲染「AdGuard 订阅」那一块。
+///
+/// 读不出来就返回空数组而不是报错：这一块是可选功能，AdGuard 目录不存在时
+/// 面板该安静地少一块，不该整页 500。
+fn adguard_sets_json(cfg: &crate::config::RulesCfg) -> Value {
+    let arr = read_adguard_desc(cfg).unwrap_or_default();
+    Value::Array(
+        arr.iter()
+            .map(|item| {
+                json!({
+                    "id": item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    "name": item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    "url": item.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                    "enabled": item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "auto_update": item.get("auto_update").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "update_interval_hours": item.get("update_interval_hours").and_then(|v| v.as_u64()).unwrap_or(24),
+                    "rule_count": item.get("rule_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                    "last_updated": item.get("last_updated").and_then(|v| v.as_str()).unwrap_or(""),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// One entry per rule set declared in `srs/*.json`.
@@ -876,6 +910,170 @@ pub(crate) async fn update_one(
     arr[idx]["last_updated"] = json!(now_iso8601());
     write_json_pretty(&path, &arr)?;
     Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// AdGuard 订阅（data/adguard/config.json + {id}.rules）
+//
+// 和 srs 是两套完全不同的描述文件：这里用 `id`（uuid）标识条目，本地文件
+// 固定叫 `{id}.rules`，内容是纯文本 AdGuard 语法而不是压缩过的 `.srs`。
+// 定时更新要同时照顾两边，所以更新逻辑单独一份。
+// ---------------------------------------------------------------------------
+
+/// `data/adguard/config.json` 的完整路径。
+///
+/// `adguard_dir` 为空时返回 `None`：空串 join 出来是规则根目录，去那里找
+/// `config.json` 会误读别的文件（`rules.rs` 里 `dir.join("")` 就是这个坑）。
+fn adguard_cfg_path(cfg: &crate::config::RulesCfg) -> Option<std::path::PathBuf> {
+    if cfg.adguard_dir.trim().is_empty() {
+        return None;
+    }
+    Some(
+        std::path::Path::new(&cfg.dir)
+            .join(&cfg.adguard_dir)
+            .join("config.json"),
+    )
+}
+
+/// 读 AdGuard 描述文件。定时更新要拿它算「哪些到期」，所以开放到 crate 内。
+pub(crate) fn read_adguard_desc(cfg: &crate::config::RulesCfg) -> Result<Vec<Value>, String> {
+    let p = adguard_cfg_path(cfg).ok_or("未配置 adguard_dir")?;
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", p.display()))
+}
+
+/// id 会被拼进文件名，先排掉路径分隔符和 `..`。
+///
+/// 正常路径上 id 必须先在上游描述文件里存在才会走到这里，所以这是纵深防御：
+/// 万一描述文件被改坏成 `../../etc/passwd`，也不至于写穿目录。
+pub(crate) fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// 把下载到的 AdGuard 规则写到 `{dir}/{id}.rules`，**校验通过才覆盖**。
+///
+/// 与 `stage_downloaded` 分开：那边按「非空行数」校验，对 AdGuard 语法太宽松
+/// （一整份全是 `@@||` 例外规则也是「有内容」），这里用真正的解析器计数。
+fn install_adguard_rules(dir: &std::path::Path, id: &str, bytes: &[u8]) -> Result<Staged, String> {
+    if bytes.is_empty() {
+        return Err("下载内容为空，已保留原文件".into());
+    }
+    if looks_like_html(bytes) {
+        return Err("下载内容看起来是 HTML 错误页，已保留原文件".into());
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| format!("下载的规则不是有效 UTF-8 文本（已保留原文件）: {e}"))?;
+    let count = crate::rules::count_adguard_rules(text);
+    if count == 0 {
+        return Err("下载的规则里没有一条能解析（已保留原文件）".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    relax_data_dir(dir);
+    let dst = dir.join(format!("{id}.rules"));
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(".new");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    Ok(Staged { tmp, dst, count })
+}
+
+/// 下载并落地一条 AdGuard 订阅，**不 reload**。
+///
+/// 成功才写 `last_updated`，与 `update_one` 同一套语义：失败保持旧值，下一轮
+/// 定时更新还会重试。
+pub(crate) async fn update_adguard_one(engine: &Arc<Engine>, id: &str) -> Result<usize, String> {
+    if !is_safe_id(id) {
+        return Err(format!("非法的规则 id: {id}"));
+    }
+    let cfg = &engine.cfg.rules;
+    let path = adguard_cfg_path(cfg).ok_or("未配置 adguard_dir，无法更新 AdGuard 规则")?;
+    let mut arr = read_adguard_desc(cfg)?;
+    let idx = arr
+        .iter()
+        .position(|x| x.get("id").and_then(|v| v.as_str()) == Some(id))
+        .ok_or_else(|| format!("没有 id 为 {id} 的 AdGuard 规则"))?;
+    let url = arr[idx]
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if url.is_empty() {
+        return Err("该 AdGuard 规则没有 URL，无法在线更新".into());
+    }
+    let socks5 = engine.socks5();
+    let bytes = download(&url, &socks5).await?;
+    let dir = path.parent().map(|p| p.to_path_buf()).ok_or("adguard 目录路径异常")?;
+    // 解析一整份规则是纯 CPU 活（大清单上万行），挪出 async worker。
+    let count = {
+        let dir = dir.clone();
+        let id = id.to_string();
+        blocking(move || install_adguard_rules(&dir, &id, &bytes)?.commit()).await?
+    };
+    arr[idx]["rule_count"] = json!(count);
+    arr[idx]["last_updated"] = json!(now_iso8601());
+    write_json_pretty(&path, &arr)?;
+    Ok(count)
+}
+
+/// `POST /api/adguard` — `{op:"update", id}` 或 `{op:"set", id, enabled?, auto_update?,
+/// update_interval_hours?}`。
+///
+/// 和 `/api/rules/toggle` 分开，是因为 AdGuard 条目的标识字段是 `id` 而不是
+/// `name`，混在一个接口里要靠猜字段判断类型，错一次就写坏描述文件。
+async fn adguard_action(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("update");
+    let id = v.get("id").and_then(|x| x.as_str()).ok_or("缺少 id")?;
+    match op {
+        "update" => {
+            let count = update_adguard_one(engine, id).await?;
+            let report = reload_rules(engine).await?;
+            Ok(json!({"id": id, "rule_count": count, "reload": report}))
+        }
+        "set" => {
+            // 只有 `enabled` 会改变匹配结果，才值得重载（重载会清空整个 DNS
+            // 缓存）。改间隔只是写个数字，没必要让所有人的缓存重来一遍。
+            let touched_enabled = v.get("enabled").and_then(|x| x.as_bool()).is_some();
+            set_adguard_flags(&engine.cfg.rules, id, &v)?;
+            if touched_enabled {
+                let report = reload_rules(engine).await?;
+                Ok(json!({"id": id, "reload": report}))
+            } else {
+                Ok(json!({"id": id}))
+            }
+        }
+        other => Err(format!("未知操作: {other}")),
+    }
+}
+
+/// 改写一条 AdGuard 条目的开关 / 自动更新 / 间隔，其余字段原样保留。
+fn set_adguard_flags(cfg: &crate::config::RulesCfg, id: &str, v: &Value) -> Result<(), String> {
+    let path = adguard_cfg_path(cfg).ok_or("未配置 adguard_dir")?;
+    let mut arr = read_adguard_desc(cfg)?;
+    let mut hit = false;
+    for item in &mut arr {
+        if item.get("id").and_then(|x| x.as_str()) != Some(id) {
+            continue;
+        }
+        hit = true;
+        for k in ["enabled", "auto_update"] {
+            if let Some(b) = v.get(k).and_then(|x| x.as_bool()) {
+                item[k] = json!(b);
+            }
+        }
+        if let Some(n) = v.get("update_interval_hours").and_then(|x| x.as_u64()) {
+            item["update_interval_hours"] = json!(n.clamp(1, 720));
+        }
+    }
+    if !hit {
+        return Err(format!("没有 id 为 {id} 的 AdGuard 规则"));
+    }
+    write_json_pretty(&path, &arr)
 }
 
 /// Type key → panel label → the descriptor file shipped for it.
@@ -1288,6 +1486,16 @@ impl Staged {
     }
 }
 
+/// 下载内容像不像一张 HTML 错误页（CDN 502、运营商劫持页、GitHub 404 页面）。
+///
+/// 只看头 512 字节：真正的清单哪怕带 BOM 或者注释头，也不会在开头写
+/// `<!DOCTYPE`。`.srs` 是二进制格式，不走这条判断。
+fn looks_like_html(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    let low = String::from_utf8_lossy(head).to_ascii_lowercase();
+    low.contains("<html") || low.contains("<!doctype")
+}
+
 /// 把下载到的内容写到 `<p>.new` 并校验，**不碰原文件**。
 ///
 /// 旧实现是下载完直接 `fs::write(目标)`，随后才去解析、失败只 `unwrap_or(0)`。
@@ -1302,12 +1510,8 @@ fn stage_downloaded(p: &std::path::Path, bytes: &[u8]) -> Result<Staged, String>
     }
     let is_srs = p.extension().and_then(|e| e.to_str()) == Some("srs");
     // 文本清单的粗判：错误页几乎都是 HTML，先花 512 字节排掉。
-    if !is_srs {
-        let head = &bytes[..bytes.len().min(512)];
-        let low = String::from_utf8_lossy(head).to_ascii_lowercase();
-        if low.contains("<html") || low.contains("<!doctype") {
-            return Err("下载内容看起来是 HTML 错误页，已保留原文件".into());
-        }
+    if !is_srs && looks_like_html(bytes) {
+        return Err("下载内容看起来是 HTML 错误页，已保留原文件".into());
     }
     let mut tmp_os = p.as_os_str().to_os_string();
     tmp_os.push(".new");
@@ -1972,6 +2176,130 @@ mod download_tests {
         assert!(
             !dir.join("geosite-cn.srs.new").exists(),
             "失败路径应清理临时文件"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod adguard_desc_tests {
+    use super::{adguard_cfg_path, read_adguard_desc, set_adguard_flags};
+    use crate::config::RulesCfg;
+
+    fn cfg_in(dir: &std::path::Path) -> RulesCfg {
+        RulesCfg {
+            dir: dir.display().to_string(),
+            adguard_dir: "adguard".into(),
+            ..Default::default()
+        }
+    }
+
+    /// `adguard_dir` 为空时不能退化成「规则根目录」——那会去读 `data/config.json`，
+    /// 也就是把别的文件当成 AdGuard 描述文件。
+    #[test]
+    fn empty_adguard_dir_resolves_to_nothing() {
+        let c = RulesCfg::default();
+        assert!(adguard_cfg_path(&c).is_none());
+        assert!(read_adguard_desc(&c).is_err());
+    }
+
+    /// 改开关只动被点的那一个字段，`url` / `name` / `rule_count` 原样保留；
+    /// 间隔要夹在 1–720 之间。
+    #[test]
+    fn set_flags_touches_only_the_requested_fields() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-adgcfg-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("adguard")).unwrap();
+        let cfg = cfg_in(&dir);
+        let path = dir.join("adguard/config.json");
+        let id = "60f0c53b-0000-0000-0000-000000000000";
+        std::fs::write(
+            &path,
+            format!(
+                r#"[{{"id":"{id}","name":"pcdn1","url":"https://example.com/p.txt",
+                     "enabled":false,"auto_update":false,"update_interval_hours":24,
+                     "rule_count":23,"last_updated":"2026-10-15T07:08:34+08:00"}}]"#
+            ),
+        )
+        .unwrap();
+
+        set_adguard_flags(&cfg, id, &serde_json::json!({"auto_update": true}))
+            .expect("开自动更新");
+        let got = read_adguard_desc(&cfg).unwrap();
+        assert_eq!(got[0]["auto_update"], serde_json::json!(true));
+        assert_eq!(got[0]["enabled"], serde_json::json!(false), "别的开关不该被碰");
+        assert_eq!(got[0]["url"], serde_json::json!("https://example.com/p.txt"));
+        assert_eq!(got[0]["last_updated"], serde_json::json!("2026-10-15T07:08:34+08:00"));
+
+        // 间隔越界要夹住，不是原样写进去。
+        set_adguard_flags(&cfg, id, &serde_json::json!({"update_interval_hours": 9999}))
+            .expect("改间隔");
+        assert_eq!(read_adguard_desc(&cfg).unwrap()[0]["update_interval_hours"], serde_json::json!(720));
+        set_adguard_flags(&cfg, id, &serde_json::json!({"update_interval_hours": 0}))
+            .expect("改间隔");
+        assert_eq!(read_adguard_desc(&cfg).unwrap()[0]["update_interval_hours"], serde_json::json!(1));
+
+        // 不存在的 id 要报错，而不是静默写一遍。
+        assert!(set_adguard_flags(&cfg, "nope", &serde_json::json!({"enabled": true})).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod adguard_install_tests {
+    use super::install_adguard_rules;
+
+    /// 坏内容绝不能覆盖能用的那份；「全是例外规则」也算坏内容。
+    ///
+    /// 最后一条是这个函数存在的理由：`stage_downloaded` 按非空行数校验，
+    /// 一份全是 `@@||domain^` 的清单在那边是「有 3 条」，实际一条都进不了
+    /// blocklist —— 覆盖上去等于悄悄把拦截关掉。
+    #[test]
+    fn adguard_install_keeps_original_on_bad_content() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-adg-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "259df415-c0c9-402d-844e-37eec627e1c7";
+        let p = dir.join(format!("{id}.rules"));
+        let good = "||keep.example^\n";
+        std::fs::write(&p, good).unwrap();
+
+        for (bad, why) in [
+            (&b""[..], "空内容应拒绝"),
+            (b"<html><body>502 Bad Gateway</body></html>", "HTML 错误页应拒绝"),
+            (b"! title\n! updated: 2026-12-12\n", "零有效规则应拒绝"),
+            (b"@@||a.example^\n@@||b.example^\n", "全是例外规则应拒绝"),
+            (b"\xff\xfe\x00bad", "非 UTF-8 应拒绝"),
+        ] {
+            assert!(
+                install_adguard_rules(&dir, id, bad).is_err(),
+                "{why}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                good,
+                "{why}：原文件必须原封不动"
+            );
+            assert!(
+                !dir.join(format!("{id}.rules.new")).exists(),
+                "{why}：失败路径不该留下临时文件"
+            );
+        }
+
+        // 合法内容才覆盖：`||x^` 记 1 条，`@@` 例外和 `!` 注释不计。
+        let n = install_adguard_rules(
+            &dir,
+            id,
+            b"! httpdns\n||httpdns.example^\n||pcdn.example^\n@@||ok.example^\n",
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        assert_eq!(n, 2, "只数真正进了 blocklist 的两条");
+        assert!(std::fs::read_to_string(&p).unwrap().contains("httpdns.example"));
+        assert!(
+            !dir.join(format!("{id}.rules.new")).exists(),
+            "成功路径不该留下临时文件"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

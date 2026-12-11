@@ -611,6 +611,23 @@ fn load_adguard(b: &mut Builder, dir: &Path, mark: u8) -> usize {
     n
 }
 
+/// 一段 AdGuard 规则文本能真正解析出多少条 —— 在线更新的校验入口。
+///
+/// 复用 [`parse_adguard_line`] 而不是数非空行，因为「行数」会放过两种坏内容：
+/// 整份都是 `@@||` 例外规则（行数好看，实际一条都没进 blocklist），以及
+/// 上游换了格式之后全部行都解析不出来的情况。用同一个解析器计数，面板显示的
+/// `rule_count` 与下次启动真正收进去的条数就永远一致。
+pub(crate) fn count_adguard_rules(text: &str) -> usize {
+    let mut b = Builder::default();
+    let mut n = 0;
+    for line in text.lines() {
+        if parse_adguard_line(line, MARK_ADGUARD, &mut b) {
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn load_hosts(map: &mut HashMap<String, Vec<IpAddr>>, path: &Path) -> Result<(), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,

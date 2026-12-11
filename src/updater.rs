@@ -5,6 +5,10 @@
 //! 这个模块把它接上：每 [`TICK`] 扫一遍描述文件，把「启用 + 开了自动更新 +
 //! 已过期」的集合交给 `api::update_one`，全部更新完再 reload 一次。
 //!
+//! 两类对象走同一套节拍：`srs/*.json` 里的规则集（标识字段 `name`）和
+//! `adguard/config.json` 里的 AdGuard 订阅（标识字段 `id`）。它们的下载、校验、
+//! 落盘完全不同，但「该不该更新」「失败怎么退避」是同一件事，所以放在一起。
+//!
 //! 几条刻意的取舍：
 //!
 //! - **不在启动时立刻跑。** 启动阶段正在解析全部 `.srs`、建 trie、连上游，
@@ -30,6 +34,35 @@ const WARMUP: Duration = Duration::from_secs(120);
 const BACKOFF_BASE: u64 = 30 * 60;
 /// 退避上限。到顶之后仍然每小时试一次，不会彻底放弃。
 const MAX_BACKOFF: u64 = 6 * 3600;
+
+/// 两类可在线更新的对象。
+///
+/// 差别只在「在描述文件里叫什么字段」和「用哪个函数更新」，其余逻辑（到期判定、
+/// 退避、批量 reload）完全共用 —— 所以用一个枚举区分，而不是抄两遍循环。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Srs,
+    Adguard,
+}
+
+impl Kind {
+    /// 描述文件里标识这条记录的字段名。
+    fn field(self) -> &'static str {
+        match self {
+            Kind::Srs => "name",
+            Kind::Adguard => "id",
+        }
+    }
+
+    /// 退避表的键前缀。两边的值域可能撞车（理论上一个 srs 集合可以叫
+    /// `259df415-…`），加前缀就永远不会互相顶掉。
+    fn tag(self) -> &'static str {
+        match self {
+            Kind::Srs => "srs",
+            Kind::Adguard => "adguard",
+        }
+    }
+}
 
 /// 失败次数 → 下次可重试的时刻（unix 秒）。
 fn next_attempt(now: i64, fails: u32) -> i64 {
@@ -96,11 +129,18 @@ fn is_due(last_updated: &str, interval_hours: u64, now: i64) -> bool {
     }
 }
 
-/// 从一份描述文件的内容里挑出本轮该更新的名字。
+/// 从一份描述文件的内容里挑出本轮该更新的记录。
 ///
-/// 和 [`due_sets`] 拆开是为了能测：这里不碰 `Engine`、不碰文件系统，喂一段
+/// 和 [`due_all`] 拆开是为了能测：这里不碰 `Engine`、不碰文件系统，喂一段
 /// JSON 就能断言。选择逻辑（四个条件 + 退避）是这功能里最容易写错的部分。
-fn due_in(arr: &[serde_json::Value], now: i64, blocked_until: &HashMap<String, i64>) -> Vec<String> {
+///
+/// `kind` 只影响两件事：从哪个字段取标识（`name` / `id`）、退避表用哪个前缀。
+fn due_in(
+    arr: &[serde_json::Value],
+    kind: Kind,
+    now: i64,
+    blocked_until: &HashMap<String, i64>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in arr {
         if item.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
@@ -109,7 +149,7 @@ fn due_in(arr: &[serde_json::Value], now: i64, blocked_until: &HashMap<String, i
         if item.get("auto_update").and_then(|v| v.as_bool()) != Some(true) {
             continue;
         }
-        let name = match item.get("name").and_then(|v| v.as_str()) {
+        let key = match item.get(kind.field()).and_then(|v| v.as_str()) {
             Some(n) if !n.is_empty() => n,
             _ => continue,
         };
@@ -117,7 +157,8 @@ fn due_in(arr: &[serde_json::Value], now: i64, blocked_until: &HashMap<String, i
         if item.get("url").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
             continue;
         }
-        if blocked_until.get(name).is_some_and(|t| now < *t) {
+        let bkey = format!("{}:{key}", kind.tag());
+        if blocked_until.get(&bkey).is_some_and(|t| now < *t) {
             continue;
         }
         let iv = item
@@ -125,28 +166,28 @@ fn due_in(arr: &[serde_json::Value], now: i64, blocked_until: &HashMap<String, i
             .and_then(|v| v.as_u64())
             .unwrap_or(24);
         let last = item.get("last_updated").and_then(|v| v.as_str()).unwrap_or("");
-        if is_due(last, iv, now) && !out.iter().any(|n| n == name) {
-            out.push(name.to_string());
+        if is_due(last, iv, now) && !out.iter().any(|n| n == key) {
+            out.push(key.to_string());
         }
     }
     out
 }
 
-/// 扫一遍所有描述文件，返回本轮该更新的规则集名字。
+/// 扫一遍所有描述文件，返回本轮该更新的对象。
 ///
 /// 只读、纯计算，不发网络请求 —— 先把名单算出来，再逐个更新，这样即使中间
 /// 某个集合卡住也不会影响「还有哪些该更新」的判断。
 ///
 /// `warned` 是「已经报过读失败的描述文件」：这个函数每 5 分钟跑一次，一个
 /// 永久坏掉的文件会刷出 288 条 WARN/天，而它其实只要被看见一次就够了。
-fn due_sets(
+fn due_all(
     engine: &Arc<Engine>,
     blocked_until: &HashMap<String, i64>,
     warned: &mut std::collections::HashSet<String>,
-) -> Vec<String> {
+) -> Vec<(Kind, String)> {
     let cfg = &engine.cfg.rules;
     let now = crate::engine::now_secs() as i64;
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(Kind, String)> = Vec::new();
     for rel in &cfg.srs_config {
         let arr = match crate::api::read_desc(cfg, rel) {
             Ok(a) => a,
@@ -157,9 +198,27 @@ fn due_sets(
                 continue;
             }
         };
-        for name in due_in(&arr, now, blocked_until) {
-            if !out.contains(&name) {
-                out.push(name);
+        for key in due_in(&arr, Kind::Srs, now, blocked_until) {
+            if !out.iter().any(|(_, n)| *n == key) {
+                out.push((Kind::Srs, key));
+            }
+        }
+    }
+    // `adguard_dir` 为空说明这台机器没启用 AdGuard 规则，别去根目录碰运气。
+    if !cfg.adguard_dir.trim().is_empty() {
+        match crate::api::read_adguard_desc(cfg) {
+            Ok(arr) => {
+                for key in due_in(&arr, Kind::Adguard, now, blocked_until) {
+                    if !out.iter().any(|(_, n)| *n == key) {
+                        out.push((Kind::Adguard, key));
+                    }
+                }
+            }
+            Err(e) => {
+                let rel = format!("{}/config.json", cfg.adguard_dir);
+                if warned.insert(rel.clone()) {
+                    crate::log_warn!("auto update: 读不了 {rel}（后续不再重复）: {e}");
+                }
             }
         }
     }
@@ -169,33 +228,46 @@ fn due_sets(
 /// 后台任务主体。由 `main` spawn 一次，跟随进程生命周期。
 pub async fn run(engine: Arc<Engine>) {
     tokio::time::sleep(WARMUP).await;
-    // name → 下次可重试的时刻。只放内存：重启后立刻重试一次是合理的。
+    // "srs:名字" / "adguard:id" → 下次可重试的时刻。只放内存：重启后立刻重试
+    // 一次是合理的。
     let mut blocked_until: HashMap<String, i64> = HashMap::new();
     let mut fails: HashMap<String, u32> = HashMap::new();
     // 读不出来的描述文件，只报一次。
     let mut warned: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
-        let due = due_sets(&engine, &blocked_until, &mut warned);
+        let due = due_all(&engine, &blocked_until, &mut warned);
         if !due.is_empty() {
-            crate::log_info!("auto update: {} set(s) due: {}", due.len(), due.join(", "));
+            let names: Vec<String> = due
+                .iter()
+                .map(|(k, n)| format!("{}:{n}", k.tag()))
+                .collect();
+            crate::log_info!("auto update: {} set(s) due: {}", due.len(), names.join(", "));
         }
         let mut updated = 0usize;
-        for name in due {
-            match crate::api::update_one(&engine, None, &name).await {
+        for (kind, key) in due {
+            let bkey = format!("{}:{key}", kind.tag());
+            let r = match kind {
+                Kind::Srs => crate::api::update_one(&engine, None, &key).await,
+                Kind::Adguard => crate::api::update_adguard_one(&engine, &key).await,
+            };
+            match r {
                 Ok(n) => {
-                    blocked_until.remove(&name);
-                    fails.remove(&name);
+                    blocked_until.remove(&bkey);
+                    fails.remove(&bkey);
                     updated += 1;
-                    crate::log_info!("auto update: {name} -> {n} rules");
+                    crate::log_info!("auto update: {}:{key} -> {n} rules", kind.tag());
                 }
                 Err(e) => {
-                    let f = fails.entry(name.clone()).or_insert(0);
+                    let f = fails.entry(bkey.clone()).or_insert(0);
                     *f += 1;
                     let now = crate::engine::now_secs() as i64;
                     let at = next_attempt(now, *f);
-                    blocked_until.insert(name.clone(), at);
+                    blocked_until.insert(bkey, at);
                     let wait_min = (at - now).max(0) / 60;
-                    crate::log_warn!("auto update: {name} 失败（{e}），{wait_min} 分钟后再试");
+                    crate::log_warn!(
+                        "auto update: {}:{key} 失败（{e}），{wait_min} 分钟后再试",
+                        kind.tag()
+                    );
                 }
             }
         }
@@ -298,15 +370,18 @@ mod tests {
         let none = HashMap::new();
 
         // 刚更新完 1 小时：不该动。
-        assert!(due_in(&arr, stamp + 3600, &none).is_empty());
+        assert!(due_in(&arr, Kind::Srs, stamp + 3600, &none).is_empty());
         // 过了 24 小时：该动。
-        assert_eq!(due_in(&arr, stamp + 24 * 3600, &none), vec!["geosite_cn"]);
+        assert_eq!(
+            due_in(&arr, Kind::Srs, stamp + 24 * 3600, &none),
+            vec!["geosite_cn"]
+        );
         // 退避期内：即使过期也不动。
-        let blocked = HashMap::from([("geosite_cn".to_string(), stamp + 48 * 3600)]);
-        assert!(due_in(&arr, stamp + 24 * 3600, &blocked).is_empty());
+        let blocked = HashMap::from([("srs:geosite_cn".to_string(), stamp + 48 * 3600)]);
+        assert!(due_in(&arr, Kind::Srs, stamp + 24 * 3600, &blocked).is_empty());
         // 退避到期后恢复。
         assert_eq!(
-            due_in(&arr, stamp + 49 * 3600, &blocked),
+            due_in(&arr, Kind::Srs, stamp + 49 * 3600, &blocked),
             vec!["geosite_cn"]
         );
     }
@@ -318,18 +393,95 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(base).unwrap();
         let none = HashMap::new();
         let now = 1_800_000_000i64;
-        assert_eq!(due_in(std::slice::from_ref(&v), now, &none), vec!["x"]);
+        assert_eq!(
+            due_in(std::slice::from_ref(&v), Kind::Srs, now, &none),
+            vec!["x"]
+        );
 
         for (k, val) in [("enabled", false), ("auto_update", false)] {
             let mut m = v.clone();
             m[k] = serde_json::json!(val);
             assert!(
-                due_in(&[m], now, &none).is_empty(),
+                due_in(&[m], Kind::Srs, now, &none).is_empty(),
                 "{k}=false 时不该被选中"
             );
         }
         let mut m = v.clone();
         m["url"] = serde_json::json!("");
-        assert!(due_in(&[m], now, &none).is_empty(), "没 URL 不该被选中");
+        assert!(
+            due_in(&[m], Kind::Srs, now, &none).is_empty(),
+            "没 URL 不该被选中"
+        );
+    }
+
+    /// AdGuard 条目的标识字段是 `id`，不是 `name`：本地文件叫 `{id}.rules`，
+    /// `update_adguard_one` 也是按 `id` 找条目。用错 kind 会得到 `httpdns`
+    /// 这种显示名，后端只会回一句「没有 id 为 httpdns 的规则」。
+    ///
+    /// JSON 抄自 `data/adguard/config.json` 的第一条，时间戳 2026-10-15T07:08:34+08:00
+    /// （= 1791932914）。
+    #[test]
+    fn adguard_entries_are_keyed_by_id() {
+        let arr: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{
+                "id": "259df415-c0c9-402d-844e-37eec627e1c7", "name": "httpdns",
+                "url": "https://example.com/httpdns.txt", "enabled": true,
+                "auto_update": true, "update_interval_hours": 24,
+                "rule_count": 95, "last_updated": "2026-10-15T07:08:34+08:00"
+            }]"#,
+        )
+        .unwrap();
+        let stamp = 1_791_932_914i64;
+        let none = HashMap::new();
+
+        assert_eq!(
+            due_in(&arr, Kind::Adguard, stamp + 48 * 3600, &none),
+            vec!["259df415-c0c9-402d-844e-37eec627e1c7"],
+            "AdGuard 要用 id 当标识"
+        );
+        assert_eq!(
+            due_in(&arr, Kind::Srs, stamp + 48 * 3600, &none),
+            vec!["httpdns"],
+            "用 name 取到的是显示名，拿它去找文件必然落空"
+        );
+    }
+
+    /// 两边的退避键带不同前缀，同名的记录不会互相顶掉。
+    #[test]
+    fn backoff_keys_do_not_collide_across_kinds() {
+        let srs: serde_json::Value = serde_json::from_str(
+            r#"{"name":"same","url":"u","enabled":true,"auto_update":true,"last_updated":""}"#,
+        )
+        .unwrap();
+        let adg: serde_json::Value = serde_json::from_str(
+            r#"{"id":"same","url":"u","enabled":true,"auto_update":true,"last_updated":""}"#,
+        )
+        .unwrap();
+        let now = 1_800_000_000i64;
+        let blocked = HashMap::from([("adguard:same".to_string(), now + 3600)]);
+
+        assert_eq!(
+            due_in(std::slice::from_ref(&srs), Kind::Srs, now, &blocked),
+            vec!["same"],
+            "adguard 的退避不该挡住同名的 srs 集合"
+        );
+        assert!(
+            due_in(std::slice::from_ref(&adg), Kind::Adguard, now, &blocked).is_empty(),
+            "自己的退避要生效"
+        );
+    }
+
+    /// 面板传来的 id 会拼进文件名，路径分隔符必须在入口就被挡掉。
+    #[test]
+    fn rejects_unsafe_adguard_ids() {
+        for bad in ["", "../x", "a/b", ".hidden", "a b", &"x".repeat(65)] {
+            assert!(
+                !crate::api::is_safe_id(bad),
+                "{bad:?} 不该被当成合法 id"
+            );
+        }
+        for ok in ["259df415-c0c9-402d-844e-37eec627e1c7", "pcdn1", "a_b-c"] {
+            assert!(crate::api::is_safe_id(ok), "{ok} 应该合法");
+        }
     }
 }

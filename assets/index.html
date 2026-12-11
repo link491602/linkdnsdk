@@ -258,6 +258,16 @@
     .g-top > .scroll { max-height: 340px; }
   }
 
+  /* AdGuard 订阅附在规则集面板里，而不是单独占一块：独立成块会把两栏网格
+     挤出一个半空的洞（.cols 是自动排布，多一块就重新洗牌）。它自己的滚动区
+     不参与 flex 拉伸，否则会把上面的规则集表压扁。 */
+  .adg-block { border-top: 1px solid var(--line); }
+  .adg-block > .hd { display: flex; align-items: center; gap: 9px; padding: 11px 18px 9px; flex-wrap: wrap; }
+  .adg-block > .hd b { font-size: 13px; font-weight: 600; color: var(--text); }
+  .adg-block > .hd span { font-size: 12px; color: var(--dim); }
+  .adg-block > .scroll { flex: 0 0 auto; }
+  .adg-block input[type=number] { width: 62px; text-align: right; }
+
   /* ---------- stat grid ---------- */
   /* 固定 5 列时，可下钻那一排多出第 6 张（本地空应答）会孤零零掉到第二行。
      改成按最小宽度自适应：1240px 内容区能排下 6 张，窄屏自动折行。 */
@@ -750,6 +760,28 @@
     </div>
     <div class="pad" style="padding-top:0">
       <span class="hint">规则集是<b>先下载到本地再引用</b>：运行时只读 <span class="mono">data/srs/</span> 下的文件，断网也能正常解析；<span class="mono">url</span> 只在点「更新」时使用。「删除」只移除条目，<b>不删本地文件</b>；三个必需规则集（<span class="mono">geosite_cn</span> / <span class="mono">geosite_nocn</span> / <span class="mono">geoip_cn</span>）不给删除按钮。</span>
+    </div>
+
+    <div class="adg-block" id="adgBlock" hidden>
+      <div class="hd">
+        <b>AdGuard 订阅</b>
+        <span><span class="mono">data/adguard/config.json</span> · 与规则集共用一套定时更新与失败退避</span>
+      </div>
+      <div class="scroll" style="max-height:220px"><table id="adg"><thead>
+        <tr>
+          <th style="width:50px">启用</th>
+          <th>名称</th>
+          <th class="c-path">本地文件</th>
+          <th class="num tip" style="width:84px" title="按 AdGuard 解析器真正收进去的条数：只有 ||domain^、/正则/ 和裸域名三种写法算数，@@ 例外与 $ 修饰符会被丢掉。">条目数</th>
+          <th style="width:118px">上次更新</th>
+          <th style="width:96px">自动更新</th>
+          <th style="width:88px">间隔(h)</th>
+          <th class="num" style="width:56px"></th>
+        </tr>
+      </thead><tbody></tbody></table></div>
+      <div class="pad" style="padding-top:0">
+        <span class="hint">这里的「启用」写回 <span class="mono">config.json</span> 的 <span class="mono">enabled</span>（停用后整份不参与匹配）；「更新」下载后<b>先校验能解析出规则</b>才覆盖 <span class="mono">{id}.rules</span>，上游返回错误页时原文件一个字节不动。</span>
+      </div>
     </div>
   </section>
 
@@ -1406,6 +1438,88 @@ function renderSrs(sets) {
   }).join("");
 }
 
+/* ---------------- AdGuard 订阅 (data/adguard/config.json) ----------------
+   和上面那块共用面板，但描述文件完全不同：标识字段是 id（uuid）而不是 name，
+   本地文件固定叫 {id}.rules，所以走 /api/adguard 而不是 /api/rules/*。 */
+var ADG_SETS = [];
+
+function renderAdg(sets) {
+  ADG_SETS = sets || [];
+  var box = $("adgBlock");
+  if (!ADG_SETS.length) { box.hidden = true; return; }
+  box.hidden = false;
+  // 这一块有输入框，而 pollRest 每 30 秒重建一次 tbody。正在改间隔时重建会把
+  // 输入框换掉、焦点和没提交的数字一起丢，所以让位给用户，下一轮再说。
+  var ae = document.activeElement;
+  if (ae && ae.closest && ae.closest("#adg input")) return;
+  $("adg").querySelector("tbody").innerHTML = ADG_SETS.map(function (s, i) {
+    return '<tr data-i="' + i + '">' +
+      '<td><button class="sw mini' + (s.enabled ? " on" : "") + '" data-act="toggle" title="' +
+        (s.enabled ? "点击停用" : "点击启用") + '" aria-label="启用开关"><span class="track"></span></button></td>' +
+      '<td class="mono" style="font-size:12.5px">' + esc(s.name) + "</td>" +
+      '<td class="c-path dim mono" style="font-size:11.5px">adguard/' + esc(s.id) + ".rules</td>" +
+      '<td class="num">' + full(s.rule_count) + "</td>" +
+      '<td class="dim" style="font-size:12.5px;white-space:nowrap">' + fmtTime(s.last_updated) + "</td>" +
+      '<td><button class="sw mini' + (s.auto_update ? " on" : "") + '" data-act="auto" title="' +
+        (s.auto_update ? "点击关闭自动更新" : "点击开启自动更新") + '" aria-label="自动更新开关"><span class="track"></span></button></td>' +
+      '<td><input type="number" min="1" max="720" step="1" data-act="interval" value="' +
+        (s.update_interval_hours || 24) + '"></td>' +
+      '<td class="num"><button class="btn ghost" data-act="update">更新</button></td>' +
+      "</tr>";
+  }).join("");
+}
+
+$("adg").addEventListener("click", async function (e) {
+  var btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  var s = ADG_SETS[+btn.closest("tr").dataset.i];
+  if (!s) return;
+  var act = btn.dataset.act;
+  btn.disabled = true;
+  try {
+    if (act === "update") {
+      btn.textContent = "更新中…";
+      var d = await postJSON("/api/adguard", { op: "update", id: s.id });
+      toast("已更新 " + s.name + " · " + full(d.rule_count) + " 条", "okm");
+    } else {
+      var payload = { op: "set", id: s.id };
+      if (act === "toggle") payload.enabled = !s.enabled;
+      else payload.auto_update = !s.auto_update;
+      await postJSON("/api/adguard", payload);
+      toast((act === "toggle"
+        ? (s.enabled ? "已停用 " : "已启用 ")
+        : (s.auto_update ? "已关闭自动更新 " : "已开启自动更新 ")) + s.name, "okm");
+    }
+    await pollRest();
+  } catch (err) {
+    toast("操作失败：" + err.message, "err");
+    if (act === "update") btn.textContent = "更新";
+  } finally { btn.disabled = false; }
+});
+
+/* 间隔改完就写回，不需要再点保存：这个字段不影响解析结果，所以后端也不会
+   为此重载规则（重载会顺带清空整个 DNS 缓存）。 */
+$("adg").addEventListener("change", async function (e) {
+  var inp = e.target.closest('input[data-act="interval"]');
+  if (!inp) return;
+  var s = ADG_SETS[+inp.closest("tr").dataset.i];
+  if (!s) return;
+  var v = parseInt(inp.value, 10);
+  if (!(v >= 1 && v <= 720)) {
+    inp.value = s.update_interval_hours || 24;
+    toast("间隔要在 1–720 小时之间", "err");
+    return;
+  }
+  try {
+    await postJSON("/api/adguard", { op: "set", id: s.id, update_interval_hours: v });
+    toast("已设为每 " + v + " 小时检查一次 · " + s.name, "okm");
+    await pollRest();
+  } catch (err) {
+    inp.value = s.update_interval_hours || 24;
+    toast("保存失败：" + err.message, "err");
+  }
+});
+
 /* ---------------- rule-set editor ---------------- */
 var F = { mode: "add", file: "", name: "" };
 
@@ -1889,6 +2003,7 @@ async function pollRest() {
   try {
     var d = await getJSON("/api/rules");
     renderSrs(d.srs_sets);
+    renderAdg(d.adguard_sets);
     renderListsNav(d.rules);
     if (d.mark_tags) {
       $("legend").innerHTML = d.mark_tags.map(function (m) {

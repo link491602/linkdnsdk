@@ -316,6 +316,7 @@ foreign_ecs_listen = ["127.0.0.1:4444"]   # 留空 = 不开放
 | `dnsmsg.rs` | 报文工具：CNAME 剥离、TTL 改写、ECS 注入、空响应构造 |
 | `watch.rs` | macOS 自愈：`getifaddrs` 指纹变化 + 休眠唤醒检测 → 重置上游连接池 |
 | `api.rs` | HTTP/1.1 API + 内嵌 WebUI（无框架、无外部资源） |
+| `updater.rs` | 规则集 / AdGuard 订阅的定时更新：到期判定、失败退避、批量重载（§11.5） |
 
 ---
 
@@ -392,7 +393,7 @@ switch9=B、switch13=A，其余按配置映射；生效分支为 `sequence_*_cnf
 | `:4444`（国外上游 + ECS，经 socks5 `:7887`） | ✅ 已恢复（0.1.9）：`foreign_ecs_listen` 调试口，跳过规则直接查 `foreign_ecs`。该组在 `leak_mode = false` 时还参与未知域名首查，见 §5.2 |
 | `cnfake`（国内 FakeIP，`:1053` mihomo） | switch9=B 才启用，实际值是 A；上游 mihomo 也未启用。**配置与界面均已移除该开关** |
 | 规则订阅自动更新 | ✅ 已实现：后台每 5 分钟扫一次，按每个集合的 `auto_update` + `update_interval_hours` 判断是否到期，见 §11.5 |
-| AdGuard 规则在线管理与更新 | 只读取本地 `config.json` 与 `.rules` 文件 |
+| AdGuard 规则在线管理与更新 | ✅ 已实现（0.1.25）：面板可启停 / 开关自动更新 / 改间隔 / 手动更新，与规则集共用定时任务，见 §11.5 |
 | `prefer_ipv4` / `prefer_ipv6` | 原版这两个开关也是 A/B 未启用；启动时会打印告警 |
 | requery 夜间重查（`nov4`/`sv4` 列表生成） | 本实现改为**实时学习**，见 8.3 |
 
@@ -854,6 +855,29 @@ stale 命中（`lazy_ttl_secs` 窗口内），所以不隐藏。
 > 为什么不做成「全局每天一次」：各个集合的上游发布节奏不同，`geosite` 天天变、
 > `geoip` 一周一次。按集合自己的间隔判断，既不浪费流量，也不会让某个集合长期陈旧。
 
+#### AdGuard 订阅也走同一套
+
+`data/adguard/config.json` 里的条目（HTTPDNS 端点、PCDN 节点那几份）字段名和
+`srs/*.json` 几乎一样，所以共用同一个定时任务：同一个 5 分钟节拍、同一条退避曲线、
+同一轮只 reload 一次。区别只有三处：
+
+| | `srs/*.json` | `adguard/config.json` |
+|---|---|---|
+| 标识字段 | `name` | `id`（uuid） |
+| 本地文件 | 描述文件里的 `files`（可多个） | 固定 `{id}.rules` |
+| 校验方式 | `srs::load` 完整解析 | 用 AdGuard 解析器**真的数一遍**能进 blocklist 的条数 |
+
+最后一条是有意的：AdGuard 清单里 `@@||domain^`（例外）、`$modifier`、装饰规则都会被
+丢弃，按「非空行数」校验会放过一整份全是例外规则的清单 —— 覆盖上去等于悄悄把拦截关掉。
+所以只有「解析出的条数 > 0」才允许覆盖，否则报错并保留原文件。
+
+面板上 AdGuard 那一块（规则集面板下半部分）可以启停、开关自动更新、改间隔、点「更新」。
+改间隔不会触发重载（它不影响解析结果，而重载会清空整个 DNS 缓存）。
+
+> 注意：自动更新跟着 `config.json` 里的 `url` 走。`httpdns` 那条指向
+> `yyysuo/firetv`，不是你自建的 `link491602/singbox` 那份 —— 想让自己维护的版本
+> 生效，得先把 `url` 改掉，或者干脆别开它的自动更新。
+
 ---
 
 ## 12. 运维
@@ -883,7 +907,7 @@ sudo ./deploy/install.sh        # 重启即合并进学习列表（seed 每次�
 | 目录 | 语义 | 原因 |
 |---|---|---|
 | `rule/` | `--ignore-existing`，**只补不覆盖** | 白名单、黑名单、灰名单、hosts 是你手工维护的。在 dnsdk 侧加过的放行/拦截不能被一次同步静默抹掉 |
-| `srs/` `adguard/` `gen-seed/` | 跟随源覆盖 | 订阅数据，dnsdk 自己不联网更新，同步是唯一的更新途径 |
+| `srs/` `adguard/` `gen-seed/` | 跟随源覆盖 | 订阅数据，以 mosdns 那边为准；dnsdk 侧的自动更新见 §11.5，重跑本脚本会把它覆盖回去 |
 
 两边都不带 `--delete`，所以在 `data/` 里新增的文件不会被删。
 
