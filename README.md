@@ -712,10 +712,15 @@ GET  /api/stats            统计 + 开关 + 学习计数 + RSS + 启动时间
 GET  /api/logs?limit=N&q=  查询日志（环形缓冲 5000 条，q 为服务端过滤）
 GET  /api/top?limit=N      热点域名
 GET  /api/slow?limit=N     最慢查询（耗时 ≥ 20ms，已排序，最多 200 条）
-GET  /api/domains?kind=    卡片下钻：proxy|direct|block|noanswer，按日志缓冲聚合
+GET  /api/domains?kind=    卡片下钻：proxy|direct|block|noanswer|cache|empty，按日志缓冲聚合
 GET  /api/cache/list      缓存内容（域名 / 类型 / 剩余 TTL / 来源上游）
-GET  /api/rules            规则集条目数
+GET  /api/rules            规则集条目数 + `srs_sets`（描述文件原样）+ `adguard_sets`
 POST /api/rules/reload     重载全部规则（不重启进程）
+POST /api/rules/toggle     启停一个规则集  {"file":"srs/sets.json","name":"...","enabled":false}
+POST /api/rules/update     在线更新一个规则集  {"file":"srs/sets.json","name":"..."}
+POST /api/rules/set        新增 / 编辑规则集  {"op":"add|edit","name":"...","url":"...","files":"...","type":"..."}
+POST /api/adguard          AdGuard 订阅  {"op":"update","id":"..."} 或 {"op":"set","id":"...","enabled":true}
+GET  /api/lists            手工清单（白 / 灰 / 黑名单）行数与文件
 GET  /api/switches         当前开关
 POST /api/switches         切换开关  {"name":"adguard","value":false}
 POST /api/cache/flush      清空缓存
@@ -723,6 +728,9 @@ POST /api/cache/save       立即落盘缓存
 GET  /api/upstreams        上游成员统计（tries/ok/fail/adopted）+ 组信息
 POST /api/upstreams        增删上游  {"op":"add|delete|restore","group":"domestic","addr":"udp://223.5.5.5"}
 POST /api/upstreams/reset  重置全部上游连接池（等同自愈动作）
+POST /api/upstreams/probe  立即探测一轮上游可用性
+GET  /api/group-settings   上游组设置（并发 / 超时 / ECS 等）
+POST /api/group-settings   改上游组设置
 GET  /api/match?name=xxx   单域名分流诊断
 ```
 
@@ -731,6 +739,15 @@ $ curl -s -X POST http://127.0.0.1:9099/api/upstreams \
     -H 'content-type: application/json' \
     -d '{"op":"delete","group":"domestic","addr":"udp://[2400:3200::1]:53"}'
 ```
+
+两条和规则相关的约束，写面板之外的工具时要知道：
+
+- **`file` 必须是 `config.toml` 的 `srs_config` 里原样列出的那个字符串。**
+  `../config.toml`、`srs/other.json` 一律 400 —— 这些接口会写回描述文件，
+  不做收口等于把主配置交给面板。
+- **定时更新会拒绝「条数骤降」的清单。** 新内容不到上次 `rule_count` 的一半
+  （且旧值 ≥ 20）就保留原文件并报错，`last_updated` 不前进。确认上游确实精简
+  了，手动点一次「更新」即放行 —— 手动路径不做这个检查。
 
 `/api/match` 是排查分流问题最快的入口：
 
@@ -954,14 +971,14 @@ sudo ./deploy/install.sh        # 重启即合并进学习列表（seed 每次�
 
 | 现象 | 排查 |
 |---|---|
-| 装完没网 | `sudo launchctl print system/com.dnsdk.service \| head -30` 看状态；`tail -50 /Applications/dnsdk/state/dnsdk.log`；立即回退 `sudo ./deploy/uninstall.sh` |
+| 装完没网 | `sudo launchctl print system/com.dnsdk.service \| head -30` 看状态；`sudo tail -50 /Applications/dnsdk/state/dnsdk.log`；立即回退 `sudo ./deploy/uninstall.sh` |
 | 所有域名都不通 | 确认 sing-box 在跑：`nc -zvu 127.0.0.1 53533`（FakeIP 依赖它） |
 | 国外域名返回真实 IP 而非 250.x | `curl ".../api/match?name=<域名>"` 看 marks；若命中 8（白名单）或 16（geosite_cn）则属正常直连 |
 | 国外域名全部超时 | 检查 SOCKS5 `127.0.0.1:7887` 是否可用；`curl .../api/upstreams` 看 foreign 组 fail 计数 |
-| 去广告失效 | `grep adguard /Applications/dnsdk/state/dnsdk.log`；若报 Permission denied，确认以 root 运行 |
+| 去广告失效 | `sudo grep adguard /Applications/dnsdk/state/dnsdk.log`。**必须加 `sudo`**：`state/` 是 `0700 root`，普通用户 `grep` 只会得到 Permission denied，不是「日志里没有这条」 |
 | 部分站点打不开但 `dig` 看着正常 | 检查 answer 的 owner name 是否等于查询名（`dig A <域名> \| grep 'IN.*A'`）。owner 与查询名不符时解析器会丢弃该记录 —— 0.1.1 已修复，0.1.0 存在此缺陷 |
 | 学习列表异常膨胀 | 关掉 `route_learning` 开关；或检查是否有客户端在发畸形 qname（现已默认拒绝） |
-| 面板顶部出现红色「降级运行」 | 有**强制规则集**（`geosite_cn` / `geosite_nocn` / `geoip_cn`）加载出 0 条。`grep DEGRADED /Applications/dnsdk/state/dnsdk.log` 看是哪一个；检查 `data/srs/` 下文件是否还在、是否被截断，然后 `POST /api/rules/reload`。降级时进程照常服务，但「直连 / 代理」的比例不可信 |
+| 面板顶部出现红色「降级运行」 | 有**强制规则集**（`geosite_cn` / `geosite_nocn` / `geoip_cn`）加载出 0 条。`sudo grep DEGRADED /Applications/dnsdk/state/dnsdk.log` 看是哪一个（`state/` 是 `0700 root`，不加 `sudo` 读不到）；检查 `data/srs/` 下文件是否还在、是否被截断，然后 `POST /api/rules/reload`。降级时进程照常服务，但「直连 / 代理」的比例不可信 |
 
 ### 13.1 降级运行：为什么坏规则不退出
 

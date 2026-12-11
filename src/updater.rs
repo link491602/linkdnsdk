@@ -19,11 +19,14 @@
 //!   失败还刷新它会让下一轮误判为「已是最新」，等于永久放弃这个集合。
 //! - **批量 reload。** 每次 `reload_rules` 都要重新解析全部 `.srs`（25–30ms），
 //!   六个集合各 reload 一次就是六倍代价。
+//! - **条数骤降就拒收。** 没人盯着的时候，宁可保留旧文件报错，也不把一份被
+//!   换掉的残缺清单落上去（见 `api::shrink_guard`）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::api::Origin;
 use crate::engine::Engine;
 
 /// 多久扫一次。规则集的粒度是「小时」，扫描只读几个小 json，成本可忽略。
@@ -104,17 +107,58 @@ fn parse_iso8601(s: &str) -> Option<i64> {
 }
 
 /// `+08:00` / `-05:30` / `Z` → 秒。没有时区后缀就当 0。
+///
+/// **从尾部读，不假设固定位置。** `last_updated` 里不止一种格式：`now_iso8601()`
+/// 写的是 `2026-12-12T01:14:04+08:00`，而 mosdns 时代留下的是带纳秒的
+/// `2025-12-19T16:32:42.281233973+08:00`。按「第 19 字节起就是时区」读，第 19
+/// 字节是 `.`，小数位会被当成小时数：上面那串会被算成 `+28:23`，比真实值早 20
+/// 小时；`…15:41:53.50139+08:00` 更狠，算成 `+50:39`，早 42 小时。
+///
+/// 偏差方向是「解析出的时刻更早」，于是这些条目会被判定为「早就该更新了」——
+/// 本来一天一次的会提前一天动，而且每次失败后下一轮又立刻重试。
 fn offset_secs(s: &str) -> i32 {
-    let rest = match s.get(19..) {
-        Some(r) => r,
-        None => return 0,
-    };
-    if rest.starts_with('Z') {
+    let b = s.as_bytes();
+    if b.last() == Some(&b'Z') {
         return 0;
     }
-    let sign = if rest.starts_with('-') { -1 } else { 1 };
-    let h: i32 = rest.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
-    let m: i32 = rest.get(4..6).and_then(|x| x.parse().ok()).unwrap_or(0);
+    // 两种写法：`+08:00`（6 字节）与 `+0800`（5 字节）。冒号在倒数第 3 位就按 6
+    // 字节读，否则退到 5 字节 —— 不能一律读 6，`…04+0800` 的最后 6 字节是
+    // `4+0800`，首字符不是符号，会被当成「没有时区」。
+    let (tail, colon) = if b.len() >= 6 && b[b.len() - 3] == b':' {
+        (&b[b.len() - 6..], true)
+    } else if b.len() >= 5 {
+        (&b[b.len() - 5..], false)
+    } else {
+        return 0;
+    };
+    let sign = match tail[0] {
+        b'+' => 1,
+        b'-' => -1,
+        // 没有时区后缀（或尾部根本不是偏移）当 UTC。
+        _ => return 0,
+    };
+    let two = |a: usize| -> Option<i32> {
+        let d = &tail[a..a + 2];
+        if d.iter().all(u8::is_ascii_digit) {
+            Some((d[0] - b'0') as i32 * 10 + (d[1] - b'0') as i32)
+        } else {
+            None
+        }
+    };
+    // `+08:00` 与 `+0800` 两种写法都认。
+    let pair = if colon {
+        (two(1), two(4))
+    } else {
+        (two(1), two(3))
+    };
+    let (h, m) = match pair {
+        (Some(h), Some(m)) => (h, m),
+        _ => return 0,
+    };
+    // 越界就当没写：`+99:99` 会把时间推到几十年外，比「当作 UTC」危险得多。
+    if h > 23 || m > 59 {
+        return 0;
+    }
     sign * (h * 3600 + m * 60)
 }
 
@@ -123,8 +167,15 @@ fn offset_secs(s: &str) -> i32 {
 /// 抽成纯函数是为了能测：`last_updated` 缺失或格式不对时按「从没成功过」处理，
 /// 这个行为是定时更新的兜底路径，最容易被改坏。
 fn is_due(last_updated: &str, interval_hours: u64, now: i64) -> bool {
+    // `saturating_mul` + 夹到 i64 上限：`update_interval_hours` 是描述文件里的
+    // 裸 u64，手改成 `u64::MAX` 时 `* 3600` 会在 release 下回绕成一个很小的数，
+    // 于是「永不到期」变成「每轮都到期」。
+    let secs = interval_hours
+        .max(1)
+        .saturating_mul(3600)
+        .min(i64::MAX as u64) as i64;
     match parse_iso8601(last_updated) {
-        Some(t) => now.saturating_sub(t) >= (interval_hours.max(1) * 3600) as i64,
+        Some(t) => now.saturating_sub(t) >= secs,
         None => true,
     }
 }
@@ -234,6 +285,11 @@ pub async fn run(engine: Arc<Engine>) {
     let mut fails: HashMap<String, u32> = HashMap::new();
     // 读不出来的描述文件，只报一次。
     let mut warned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 「磁盘上已经是新规则，但内存里还是旧的」。`update_one` 成功时已经写了
+    // `last_updated`，下一轮不会再选中这些集合 —— 不靠这个标志重试，两边就要
+    // 一直分叉到下一个间隔到期（默认 24 小时）。
+    let mut dirty = false;
+    let mut reload_fails = 0u32;
     loop {
         let due = due_all(&engine, &blocked_until, &mut warned);
         if !due.is_empty() {
@@ -247,8 +303,10 @@ pub async fn run(engine: Arc<Engine>) {
         for (kind, key) in due {
             let bkey = format!("{}:{key}", kind.tag());
             let r = match kind {
-                Kind::Srs => crate::api::update_one(&engine, None, &key).await,
-                Kind::Adguard => crate::api::update_adguard_one(&engine, &key).await,
+                Kind::Srs => crate::api::update_one(&engine, None, &key, Origin::Auto).await,
+                Kind::Adguard => {
+                    crate::api::update_adguard_one(&engine, &key, Origin::Auto).await
+                }
             };
             match r {
                 Ok(n) => {
@@ -272,10 +330,30 @@ pub async fn run(engine: Arc<Engine>) {
             }
         }
         // 只 reload 一次：每更新一个集合就重解析全部 .srs，代价是六倍。
-        if updated > 0 {
+        // `dirty` 也要在这里兜一次：上一轮重载失败的话，这一轮即使没有集合到期
+        // 也得重试，否则新文件躺在磁盘上、匹配还在用旧 trie。
+        if updated > 0 || dirty {
             match crate::api::reload_rules(&engine).await {
-                Ok(_) => {}
-                Err(e) => crate::log_error!("auto update: 落地后重载规则失败: {e}"),
+                Ok(_) => {
+                    if reload_fails > 0 {
+                        crate::log_info!("auto update: 重载规则恢复正常");
+                        reload_fails = 0;
+                    }
+                    dirty = false;
+                }
+                Err(e) => {
+                    dirty = true;
+                    reload_fails += 1;
+                    // 每 5 分钟一条会刷满日志，重载失败又往往是持续状态（目录
+                    // 权限、文件损坏）。第一次必报，之后约每小时提一次。
+                    if reload_fails == 1 || reload_fails.is_multiple_of(12) {
+                        crate::log_error!(
+                            "auto update: 落地后重载规则失败（第 {reload_fails} 次，\
+                             每 {} 分钟重试一次）: {e}",
+                            TICK.as_secs() / 60
+                        );
+                    }
+                }
             }
         }
         tokio::time::sleep(TICK).await;
@@ -311,6 +389,64 @@ mod tests {
         let a = parse_iso8601("2026-12-12T08:00:00+08:00").unwrap();
         let b = parse_iso8601("2026-12-12T08:00:00Z").unwrap();
         assert_eq!(b - a, 8 * 3600);
+    }
+
+    /// 偏移必须从**尾部**读。带小数秒时第 19 字节是 `.`，按固定位置读会把小数
+    /// 当成小时数（真实踩过：`…42.281233973+08:00` 被算成 +28:23）。
+    #[test]
+    fn offset_is_read_from_the_tail_not_a_fixed_column() {
+        for s in [
+            "2025-12-19T16:32:42.281233973+08:00",
+            "2026-11-11T15:41:53.50139+08:00",
+            "2026-10-15T07:08:34.086079+08:00",
+            "2026-12-12T01:14:04+08:00",
+        ] {
+            assert_eq!(offset_secs(s), 8 * 3600, "{s} 的偏移应恒为 +8 小时");
+        }
+        assert_eq!(offset_secs("2026-12-12T01:14:04Z"), 0);
+        assert_eq!(offset_secs("2026-12-12T01:14:04"), 0, "无后缀当 UTC");
+        assert_eq!(
+            offset_secs("2026-12-12T01:14:04-05:30"),
+            -(5 * 3600 + 30 * 60)
+        );
+        assert_eq!(offset_secs("2026-12-12T01:14:04+0800"), 8 * 3600, "无冒号写法");
+        // 越界不能把时间推到几十年外 —— 当作 UTC 比当 +99 小时安全。
+        assert_eq!(offset_secs("2026-12-12T01:14:04+99:99"), 0);
+        assert_eq!(offset_secs("2026-12-12T01:14:04+08:99"), 0);
+    }
+
+    /// 拿 mosdns 写下的真实纳秒时间戳钉死。这三条都来自生产描述文件。
+    #[test]
+    fn parses_the_nanosecond_stamps_mosdns_left_behind() {
+        assert_eq!(
+            parse_iso8601("2025-12-19T16:32:42.281233973+08:00"),
+            Some(1_766_133_162)
+        );
+        assert_eq!(
+            parse_iso8601("2026-11-11T15:41:53.50139+08:00"),
+            Some(1_794_382_913)
+        );
+        assert_eq!(
+            parse_iso8601("2026-10-15T07:08:34.086079+08:00"),
+            Some(1_792_019_314)
+        );
+    }
+
+    /// 带小数秒的时间戳必须和「同一时刻的无小数写法」解析成同一个值。
+    #[test]
+    fn fractional_seconds_do_not_shift_the_instant() {
+        let a = parse_iso8601("2025-12-19T16:32:42.281233973+08:00").unwrap();
+        let b = parse_iso8601("2025-12-19T16:32:42+08:00").unwrap();
+        assert_eq!(a, b, "小数秒只该被丢掉，不该改变时刻");
+    }
+
+    /// 间隔字段被手改成天文数字时不能回绕成「每轮都到期」。
+    #[test]
+    fn absurd_interval_never_wraps_to_always_due() {
+        let now = 1_800_000_000i64;
+        let stamp = crate::api::iso8601_of(now);
+        assert!(!is_due(&stamp, u64::MAX, now), "u64::MAX 小时 = 永不到期");
+        assert!(!is_due(&stamp, 1_000_000, now));
     }
 
     /// 拿描述文件里的真实值钉死：`2026-12-09T01:45:52+08:00` 必须等于

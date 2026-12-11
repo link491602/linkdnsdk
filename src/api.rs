@@ -778,6 +778,22 @@ pub(crate) async fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> 
               "degraded": report.degraded}))
 }
 
+/// 把请求里的 `file` 收敛到 `srs_config` 声明过的那个相对路径上。
+///
+/// 这些接口会**写回**描述文件，而 `file` 是客户端给的：直接 `join` 等于允许
+/// 把 `../config.toml`、`srs/../config.toml` 当成描述文件读一遍再写一遍。只
+/// 接受配置里列出的原文（面板回传的就是这个值），多一个字都不认。
+fn desc_rel(cfg: &crate::config::RulesCfg, file: &str) -> Result<String, String> {
+    let f = file.trim();
+    if f.is_empty() {
+        return Err("file 不能为空".into());
+    }
+    if cfg.srs_config.iter().any(|r| r == f) {
+        return Ok(f.to_string());
+    }
+    Err(format!("{f} 不是 config.toml 的 srs_config 里声明的描述文件，拒绝读写"))
+}
+
 /// `POST /api/rules/toggle` — `{file, name, enabled}`.
 ///
 /// Rewrites one element of the `srs/*.json` descriptor. The descriptor is the
@@ -786,9 +802,10 @@ pub(crate) async fn reload_rules(engine: &Arc<Engine>) -> Result<Value, String> 
 fn set_srs_enabled(cfg: &crate::config::RulesCfg, body: &[u8]) -> Result<(), String> {
     let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let file = v.get("file").and_then(|x| x.as_str()).ok_or("缺少 file")?;
+    let file = desc_rel(cfg, file)?;
     let name = v.get("name").and_then(|x| x.as_str()).ok_or("缺少 name")?;
     let enabled = v.get("enabled").and_then(|x| x.as_bool()).ok_or("缺少 enabled")?;
-    let path = std::path::Path::new(&cfg.dir).join(file);
+    let path = std::path::Path::new(&cfg.dir).join(&file);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("read {file}: {e}"))?;
     let mut arr: Vec<Value> = serde_json::from_str(&text).map_err(|e| format!("parse {file}: {e}"))?;
     let mut hit = false;
@@ -817,6 +834,39 @@ fn write_json_pretty(path: &std::path::Path, arr: &[Value]) -> Result<(), String
     Ok(())
 }
 
+/// 这次更新是谁发起的。只影响一件事：自动更新会拒绝「条数骤降」的清单。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Origin {
+    /// 定时任务。没人在电脑前看着，宁可保留旧文件、报错让人来看。
+    Auto,
+    /// 面板上点「更新」。人已经做了决定，缩水也是他要的。
+    Manual,
+}
+
+/// 旧条数少于这个值时不做体量检查：小清单本来就会合法地上下浮动几条。
+const SHRINK_MIN_OLD: u64 = 20;
+
+/// 自动更新的体量兜底：新清单条数不到旧的一半就拒收。
+///
+/// 为什么只拦自动路径：手动点「更新」是人在电脑前做的决定（常见情形就是上游
+/// 换成了一份精简清单），拦下来只会碍事。
+///
+/// 代价说清楚：上游**合法地**把清单缩掉一半以上时，自动更新会一直拒收，
+/// `last_updated` 也不再前进，面板上能看到失败原因；手动点一次「更新」即放行。
+/// 这个取舍是有意的 —— 静默换成一份残缺清单，比一直报错难发现得多。
+fn shrink_guard(origin: Origin, old: u64, new: usize) -> Result<(), String> {
+    if origin != Origin::Auto || old < SHRINK_MIN_OLD {
+        return Ok(());
+    }
+    if (new as u64).saturating_mul(2) >= old {
+        return Ok(());
+    }
+    Err(format!(
+        "新清单只有 {new} 条，上次是 {old} 条（不到一半），已保留原文件。\
+         若确认上游确实换成了精简清单，在面板上手动点一次「更新」即可放行"
+    ))
+}
+
 /// `POST /api/rules/update` — `{file, name}`: download the set's `url` over the
 /// configured socks5, overwrite its local file, refresh `rule_count` /
 /// `last_updated`, then reload.
@@ -824,7 +874,7 @@ async fn update_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, Stri
     let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let name = v.get("name").and_then(|x| x.as_str()).ok_or("缺少 name")?;
     let file = v.get("file").and_then(|x| x.as_str());
-    let count = update_one(engine, file, name).await?;
+    let count = update_one(engine, file, name, Origin::Manual).await?;
     let report = reload_rules(engine).await?;
     Ok(json!({"updated": name, "rule_count": count, "reload": report}))
 }
@@ -877,6 +927,7 @@ pub(crate) async fn update_one(
     engine: &Arc<Engine>,
     file_hint: Option<&str>,
     name: &str,
+    origin: Origin,
 ) -> Result<usize, String> {
     let cfg = &engine.cfg.rules;
     let (path, mut arr, idx) = locate_set(cfg, file_hint, name)?;
@@ -884,6 +935,7 @@ pub(crate) async fn update_one(
     if url.is_empty() {
         return Err("该规则集没有 URL，无法在线更新".into());
     }
+    let old = arr[idx].get("rule_count").and_then(|v| v.as_u64()).unwrap_or(0);
     let files: Vec<String> = match arr[idx].get("files") {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
@@ -900,11 +952,13 @@ pub(crate) async fn update_one(
     let dir = std::path::Path::new(&cfg.dir);
     // 一次更新里可能有多个 files：全部校验通过才统一覆盖，避免半新半旧。
     // 校验要对每个文件跑一次完整 `srs::load`，属于纯 CPU + 文件 IO，挪出 worker。
+    // `bytes` / `files` 后面不再用到，直接 move 进闭包，不 clone（一份 .srs 几 MB）。
     let count = {
         let dir = dir.to_path_buf();
-        let files = files.clone();
-        let bytes = bytes.clone();
-        blocking(move || install_downloaded_all(&dir, &files, &bytes)).await?
+        blocking(move || {
+            install_downloaded_all(&dir, &files, &bytes, |n| shrink_guard(origin, old, n))
+        })
+        .await?
     };
     arr[idx]["rule_count"] = json!(count);
     arr[idx]["last_updated"] = json!(now_iso8601());
@@ -975,9 +1029,7 @@ fn install_adguard_rules(dir: &std::path::Path, id: &str, bytes: &[u8]) -> Resul
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     relax_data_dir(dir);
     let dst = dir.join(format!("{id}.rules"));
-    let mut tmp_os = dst.as_os_str().to_os_string();
-    tmp_os.push(".new");
-    let tmp = std::path::PathBuf::from(tmp_os);
+    let tmp = tmp_path(&dst);
     std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     Ok(Staged { tmp, dst, count })
 }
@@ -1026,7 +1078,11 @@ fn adguard_zero_reason(text: &str) -> String {
 ///
 /// 成功才写 `last_updated`，与 `update_one` 同一套语义：失败保持旧值，下一轮
 /// 定时更新还会重试。
-pub(crate) async fn update_adguard_one(engine: &Arc<Engine>, id: &str) -> Result<usize, String> {
+pub(crate) async fn update_adguard_one(
+    engine: &Arc<Engine>,
+    id: &str,
+    origin: Origin,
+) -> Result<usize, String> {
     if !is_safe_id(id) {
         return Err(format!("非法的规则 id: {id}"));
     }
@@ -1037,6 +1093,7 @@ pub(crate) async fn update_adguard_one(engine: &Arc<Engine>, id: &str) -> Result
         .iter()
         .position(|x| x.get("id").and_then(|v| v.as_str()) == Some(id))
         .ok_or_else(|| format!("没有 id 为 {id} 的 AdGuard 规则"))?;
+    let old = arr[idx].get("rule_count").and_then(|v| v.as_u64()).unwrap_or(0);
     let url = arr[idx]
         .get("url")
         .and_then(|v| v.as_str())
@@ -1049,11 +1106,17 @@ pub(crate) async fn update_adguard_one(engine: &Arc<Engine>, id: &str) -> Result
     let bytes = download(&url, &socks5).await?;
     let dir = path.parent().map(|p| p.to_path_buf()).ok_or("adguard 目录路径异常")?;
     // 解析一整份规则是纯 CPU 活（大清单上万行），挪出 async worker。
-    let count = {
+    let staged = {
         let dir = dir.clone();
         let id = id.to_string();
-        blocking(move || install_adguard_rules(&dir, &id, &bytes)?.commit()).await?
+        blocking(move || install_adguard_rules(&dir, &id, &bytes)).await?
     };
+    // 体量兜底要放在 commit 之前：拒收时原文件一个字节都不该动。
+    if let Err(e) = shrink_guard(origin, old, staged.count) {
+        staged.discard();
+        return Err(e);
+    }
+    let count = staged.commit()?;
     arr[idx]["rule_count"] = json!(count);
     arr[idx]["last_updated"] = json!(now_iso8601());
     write_json_pretty(&path, &arr)?;
@@ -1071,7 +1134,7 @@ async fn adguard_action(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, Stri
     let id = v.get("id").and_then(|x| x.as_str()).ok_or("缺少 id")?;
     match op {
         "update" => {
-            let count = update_adguard_one(engine, id).await?;
+            let count = update_adguard_one(engine, id, Origin::Manual).await?;
             let report = reload_rules(engine).await?;
             Ok(json!({"id": id, "rule_count": count, "reload": report}))
         }
@@ -1162,7 +1225,10 @@ fn srs_default_file(ty: &str) -> Option<&'static str> {
 
 /// 读一个 `srs/*.json` 描述文件。定时更新也要用，所以开放到 crate 内。
 pub(crate) fn read_desc(cfg: &crate::config::RulesCfg, rel: &str) -> Result<Vec<Value>, String> {
-    let path = std::path::Path::new(&cfg.dir).join(rel);
+    // 单点收口：所有描述文件读取都经过这里，`file_hint` 这种客户端来的路径
+    // 也就一并被限制在 `srs_config` 内。
+    let rel = desc_rel(cfg, rel)?;
+    let path = std::path::Path::new(&cfg.dir).join(&rel);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("read {rel}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("parse {rel}: {e}"))
 }
@@ -1417,15 +1483,17 @@ async fn edit_srs_set(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, String
         let socks5 = engine.socks5();
         let bytes = download(&form.url, &socks5).await?;
         // 同 update_srs_set：全部校验通过才统一覆盖，坏内容一律保留原文件。
+        // 这是「新建规则集」的首次下载，本地本来就没有可比对的旧文件，所以不做
+        // 体量兜底（`|_| Ok(())`）。
+        let nbytes = bytes.len();
         {
             let dir = dir.to_path_buf();
             let files = form.files.clone();
-            let bytes = bytes.clone();
-            blocking(move || install_downloaded_all(&dir, &files, &bytes)).await?;
+            blocking(move || install_downloaded_all(&dir, &files, &bytes, |_| Ok(()))).await?;
         }
         rule_count = form.files.iter().map(|f| count_rules(&dir.join(f))).sum::<usize>() as u64;
         last_updated = now_iso8601();
-        crate::log_info!("srs {op}: downloaded {} ({} bytes)", form.url, bytes.len());
+        crate::log_info!("srs {op}: downloaded {} ({} bytes)", form.url, nbytes);
     } else {
         // Files are already on disk: recount only when the path changed (a new
         // set, or an edit that points elsewhere). Reparsing a 20 MB `.srs` on
@@ -1520,7 +1588,7 @@ async fn download(url: &str, socks5: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// 一个已经通过校验、但还没覆盖目标文件的下载产物（落在 `<file>.new`）。
+/// 一个已经通过校验、但还没覆盖目标文件的下载产物（落在同目录的临时文件里）。
 ///
 /// 分成「校验」和「落盘」两步，是为了让一次更新里的多个 `files` 具备原子性：
 /// 全部校验通过才逐个 rename。否则第一个文件已覆盖、第二个失败时，规则集会
@@ -1529,6 +1597,40 @@ struct Staged {
     tmp: std::path::PathBuf,
     dst: std::path::PathBuf,
     count: usize,
+}
+
+/// 给目标文件配一个**独一份**的临时路径：`<p>.<pid>-<序号>.new`。
+///
+/// 早先用的是固定 `<p>.new`，而「手动点更新」和「定时更新」是两条独立的任务
+/// 流，同一个集合完全可能被两边同时选中：两次 `fs::write` 落在同一个路径上，
+/// 后写的把先写的盖掉，先写完的那个随后 rename，就把「另一半还在写的内容」
+/// 搬进了正式路径 —— 校验是在写完以后做的，所以这时校验的是别人写了一半的
+/// 文件。加 pid + 进程内自增序号之后，每次调用独占一个名字，各自 rename 各自
+/// 的产物。
+fn tmp_path(p: &std::path::Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut s = p.as_os_str().to_os_string();
+    s.push(format!(".{}-{}.new", std::process::id(), n));
+    std::path::PathBuf::from(s)
+}
+
+/// 目录里还剩下哪些临时文件。临时名带 pid 与序号，断言具体文件名没有意义，
+/// 只能扫一遍目录。
+#[cfg(test)]
+fn tmp_files_left(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.ends_with(".new") {
+                out.push(n);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 impl Staged {
@@ -1557,7 +1659,7 @@ fn looks_like_html(bytes: &[u8]) -> bool {
     low.contains("<html") || low.contains("<!doctype")
 }
 
-/// 把下载到的内容写到 `<p>.new` 并校验，**不碰原文件**。
+/// 把下载到的内容写到同目录的临时文件（见 [`tmp_path`]）并校验，**不碰原文件**。
 ///
 /// 旧实现是下载完直接 `fs::write(目标)`，随后才去解析、失败只 `unwrap_or(0)`。
 /// 于是上游返回 502 页面、CDN 劫持页或半截文件时，好文件被永久覆盖；更糟的是
@@ -1574,9 +1676,7 @@ fn stage_downloaded(p: &std::path::Path, bytes: &[u8]) -> Result<Staged, String>
     if !is_srs && looks_like_html(bytes) {
         return Err("下载内容看起来是 HTML 错误页，已保留原文件".into());
     }
-    let mut tmp_os = p.as_os_str().to_os_string();
-    tmp_os.push(".new");
-    let tmp = std::path::PathBuf::from(tmp_os);
+    let tmp = tmp_path(p);
     std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
 
     let count = if is_srs {
@@ -1624,18 +1724,30 @@ fn stage_downloaded(p: &std::path::Path, bytes: &[u8]) -> Result<Staged, String>
 fn install_downloaded(p: &std::path::Path, bytes: &[u8]) -> Result<usize, String> {
     stage_downloaded(p, bytes)?.commit()
 }
-
-/// 一次更新里可能有多个 `files`。先把它们**全部**校验到临时文件，全部通过
-/// 再逐个 rename —— 任何一个失败都会丢弃全部临时文件，原文件一个字节不动。
-fn install_downloaded_all(dir: &std::path::Path, files: &[String], bytes: &[u8]) -> Result<usize, String> {
+/// 一次更新里可能有多个 `files`。先把它们**全部**校验到临时文件，再跑一遍
+/// `check`（体量兜底），全部通过才逐个 rename —— 任何一步失败都会丢弃全部临时
+/// 文件，原文件一个字节不动。
+fn install_downloaded_all(
+    dir: &std::path::Path,
+    files: &[String],
+    bytes: &[u8],
+    check: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<usize, String> {
     let mut staged = Vec::new();
     for rel in files {
         let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-            relax_data_dir(parent);
-        }
-        match stage_downloaded(&p, bytes) {
+        // 建目录也要走「失败就丢弃已 staged」这条路：早先这里是 `?` 直接返回，
+        // 前面几个文件留在磁盘上的临时文件没人清，`data/` 里就会攒下一堆
+        // `*.new`。
+        let one = (|| -> Result<Staged, String> {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                relax_data_dir(parent);
+            }
+            stage_downloaded(&p, bytes)
+        })();
+        match one {
             Ok(s) => staged.push(s),
             Err(e) => {
                 for s in staged {
@@ -1645,10 +1757,18 @@ fn install_downloaded_all(dir: &std::path::Path, files: &[String], bytes: &[u8])
             }
         }
     }
-    // 到这里每个文件都已成功写入同目录的 `.new`，rename 只是换名字。同一目录内
-    // rename 是原子的，且能写 `.new` 就说明目录可写，所以这一步失败的概率可以
-    // 忽略；真失败时前面已 rename 的会留下，但不会出现「半截文件」——要么是旧
-    // 内容，要么是完整的新内容。
+    // 全部 staged 之后再跑体量检查：这一步还没 rename，拒收就是「什么都没发生」。
+    let staged_total: usize = staged.iter().map(|s| s.count).sum();
+    if let Err(e) = check(staged_total) {
+        for s in staged {
+            s.discard();
+        }
+        return Err(e);
+    }
+    // 到这里每个文件都已成功写入同目录的临时文件，rename 只是换名字。同一目录
+    // 内 rename 是原子的，且能写临时文件就说明目录可写，所以这一步失败的概率
+    // 可以忽略；真失败时前面已 rename 的会留下，但不会出现「半截文件」——要么
+    // 是旧内容，要么是完整的新内容。
     let mut total = 0usize;
     for s in staged {
         total += s.commit()?;
@@ -2180,7 +2300,28 @@ mod kind_tests {
 
 #[cfg(test)]
 mod download_tests {
-    use super::install_downloaded;
+    use super::{install_downloaded, tmp_files_left, tmp_path};
+
+    /// 同一个目标的两次暂存必须各用各的临时文件。
+    ///
+    /// 固定 `<p>.new` 时，手动更新与定时更新同时命中一个集合，后写的会盖掉先
+    /// 写的，先写完的那次 rename 就把别人写了一半的内容搬进正式路径 —— 而校验
+    /// 发生在写完之后，等于校验了一个别人正在写的文件。
+    #[test]
+    fn concurrent_stages_never_share_a_temp_path() {
+        let p = std::path::Path::new("/data/srs/x.srs");
+        let a = tmp_path(p);
+        let b = tmp_path(p);
+        assert_ne!(a, b, "两次调用必须拿到不同的临时路径");
+        let name = a.to_string_lossy().into_owned();
+        assert!(name.ends_with(".new"), "{name}");
+        assert!(
+            name.contains(&format!(".{}-", std::process::id())),
+            "名字里要带 pid，重启后不会撞到上一轮的残留: {name}"
+        );
+        // 目标文件名要完整保留在临时名前面，出事时能一眼看出是谁的。
+        assert!(name.starts_with("/data/srs/x.srs."), "{name}");
+    }
 
     /// 坏内容绝不能覆盖能用的那份 —— 这是"下次启动 exit(3) → 整机没 DNS"的源头。
     #[test]
@@ -2212,8 +2353,9 @@ mod download_tests {
         assert_eq!(n, 2);
         assert!(std::fs::read_to_string(&p).unwrap().contains("a.example"));
         assert!(
-            !dir.join("whitelist.txt.new").exists(),
-            "成功路径不该留下临时文件"
+            tmp_files_left(&dir).is_empty(),
+            "成功路径不该留下临时文件: {:?}",
+            tmp_files_left(&dir)
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2235,8 +2377,9 @@ mod download_tests {
             "原文件必须原封不动"
         );
         assert!(
-            !dir.join("geosite-cn.srs.new").exists(),
-            "失败路径应清理临时文件"
+            tmp_files_left(&dir).is_empty(),
+            "失败路径应清理临时文件: {:?}",
+            tmp_files_left(&dir)
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2386,7 +2529,7 @@ mod adguard_desc_tests {
 
 #[cfg(test)]
 mod adguard_install_tests {
-    use super::install_adguard_rules;
+    use super::{install_adguard_rules, tmp_files_left};
 
     /// 坏内容绝不能覆盖能用的那份；「全是例外规则」也算坏内容。
     ///
@@ -2420,8 +2563,9 @@ mod adguard_install_tests {
                 "{why}：原文件必须原封不动"
             );
             assert!(
-                !dir.join(format!("{id}.rules.new")).exists(),
-                "{why}：失败路径不该留下临时文件"
+                tmp_files_left(&dir).is_empty(),
+                "{why}：失败路径不该留下临时文件: {:?}",
+                tmp_files_left(&dir)
             );
         }
 
@@ -2437,8 +2581,9 @@ mod adguard_install_tests {
         assert_eq!(n, 2, "只数真正进了 blocklist 的两条");
         assert!(std::fs::read_to_string(&p).unwrap().contains("httpdns.example"));
         assert!(
-            !dir.join(format!("{id}.rules.new")).exists(),
-            "成功路径不该留下临时文件"
+            tmp_files_left(&dir).is_empty(),
+            "成功路径不该留下临时文件: {:?}",
+            tmp_files_left(&dir)
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2446,39 +2591,42 @@ mod adguard_install_tests {
 
 #[cfg(test)]
 mod batch_download_tests {
-    use super::install_downloaded_all;
+    use super::{install_downloaded_all, tmp_files_left};
 
     /// 一次更新涉及多个 files 时，任何一个失败都不能留下"半新半旧"的规则集。
     ///
-    /// 构造：第二个文件的临时路径被占成目录（`fs::write` 会失败），第一个本来
-    /// 可以成功。期望是第一个也被丢弃、两个原文件都保持原样。
+    /// 构造：把第二个文件的父路径占成一个**普通文件**，`create_dir_all` 必然
+    /// 失败（`ENOTDIR`，root 也一样），而第一个本来可以成功。期望是第一个也被
+    /// 丢弃、原文件保持原样、临时文件一个不剩。
+    ///
+    /// 早先这里靠「把 `b.txt.new` 占成目录」来制造失败；临时文件名带上 pid 与
+    /// 序号后那个位置已经猜不到了，所以改成从父目录下手。
     #[test]
     fn batch_install_discards_everything_when_one_file_fails() {
         let dir = std::env::temp_dir().join(format!("dnsdk-batch-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"ORIG-A").unwrap();
-        std::fs::write(dir.join("b.txt"), b"ORIG-B").unwrap();
-        // 占位成目录，让第二个文件的 `.new` 写不进去
-        std::fs::create_dir_all(dir.join("b.txt.new")).unwrap();
+        // 本该是目录的位置放了普通文件
+        std::fs::write(dir.join("blocked"), b"not a dir").unwrap();
 
-        let files = vec!["a.txt".to_string(), "b.txt".to_string()];
-        let e = install_downloaded_all(&dir, &files, b"domain:x.example\n").unwrap_err();
-        assert!(!e.is_empty(), "应返回具体错误");
+        let files = vec!["a.txt".to_string(), "blocked/b.txt".to_string()];
+        let e = install_downloaded_all(&dir, &files, b"domain:x.example\n", |_| Ok(())).unwrap_err();
+        assert!(e.starts_with("mkdir "), "应是建目录失败: {e}");
 
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "ORIG-A",
             "第一个文件不该被覆盖"
         );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
-            "ORIG-B",
-            "第二个文件不该被覆盖"
+        assert!(
+            !dir.join("blocked/b.txt").exists(),
+            "失败的那个文件不该落地"
         );
         assert!(
-            !dir.join("a.txt.new").exists(),
-            "失败时应丢弃已 staged 的临时文件"
+            tmp_files_left(&dir).is_empty(),
+            "失败时应丢弃已 staged 的临时文件: {:?}",
+            tmp_files_left(&dir)
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2493,14 +2641,18 @@ mod batch_download_tests {
         std::fs::write(dir.join("b.txt"), b"old-b").unwrap();
 
         let files = vec!["a.txt".to_string(), "b.txt".to_string()];
-        let n = install_downloaded_all(&dir, &files, b"domain:x.example\ndomain:y.example\n").unwrap();
+        let n = install_downloaded_all(&dir, &files, b"domain:x.example\ndomain:y.example\n", |_| Ok(()))
+            .unwrap();
         assert_eq!(n, 4, "两个文件各 2 行，应累加");
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "domain:x.example\ndomain:y.example\n"
         );
-        assert!(!dir.join("a.txt.new").exists());
-        assert!(!dir.join("b.txt.new").exists());
+        assert!(
+            tmp_files_left(&dir).is_empty(),
+            "全部成功也不该留下临时文件: {:?}",
+            tmp_files_left(&dir)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2514,10 +2666,111 @@ mod batch_download_tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let files = vec!["a.txt".to_string()];
-        install_downloaded_all(&dir, &files, b"domain:x.example\n").unwrap();
+        install_downloaded_all(&dir, &files, b"domain:x.example\n", |_| Ok(())).unwrap();
 
         let mode = std::fs::metadata(dir.join("a.txt")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "落地文件应是 0644，实际 {mode:o}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 体量检查没过 = 什么都没发生：原文件不动，临时文件也不留。
+    #[test]
+    fn batch_install_rolls_back_when_the_check_rejects() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-batch-shrink-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"ORIG-A").unwrap();
+
+        let files = vec!["a.txt".to_string()];
+        let e = install_downloaded_all(&dir, &files, b"domain:x.example\n", |_| {
+            Err("条数骤降".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(e, "条数骤降");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "ORIG-A",
+            "检查没过时原文件必须原封不动"
+        );
+        assert!(
+            tmp_files_left(&dir).is_empty(),
+            "检查没过时不该留下临时文件: {:?}",
+            tmp_files_left(&dir)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod shrink_tests {
+    use super::{shrink_guard, Origin, SHRINK_MIN_OLD};
+
+    /// 自动更新：条数掉到一半以下就拒收。
+    #[test]
+    fn auto_update_rejects_a_list_that_lost_half_its_rules() {
+        assert!(shrink_guard(Origin::Auto, 1000, 499).is_err(), "不到一半应拒收");
+        assert!(shrink_guard(Origin::Auto, 1000, 500).is_ok(), "正好一半放行");
+        assert!(shrink_guard(Origin::Auto, 1000, 1200).is_ok(), "变多当然放行");
+        // 报错要说清「怎么办」，否则只能干看着面板发红。
+        let msg = shrink_guard(Origin::Auto, 1000, 10).unwrap_err();
+        assert!(msg.contains("10") && msg.contains("1000"), "{msg}");
+        assert!(msg.contains("手动"), "要告诉人怎么放行: {msg}");
+    }
+
+    /// 小清单不做检查：几十条的清单合法地上下浮动是常态。
+    #[test]
+    fn tiny_lists_are_exempt() {
+        assert!(shrink_guard(Origin::Auto, SHRINK_MIN_OLD - 1, 1).is_ok());
+        assert!(shrink_guard(Origin::Auto, 0, 1).is_ok(), "没有旧值可比");
+        assert!(shrink_guard(Origin::Auto, SHRINK_MIN_OLD, 1).is_err());
+    }
+
+    /// 手动更新一律放行：人在电脑前做的决定，缩水通常是他换成了精简清单。
+    #[test]
+    fn manual_update_is_never_blocked() {
+        assert!(shrink_guard(Origin::Manual, 100_000, 3).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod desc_rel_tests {
+    use super::desc_rel;
+    use crate::config::RulesCfg;
+
+    fn cfg() -> RulesCfg {
+        RulesCfg {
+            srs_config: vec!["srs/sets.json".into(), "srs/extra.json".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn accepts_exactly_what_config_declares() {
+        assert_eq!(desc_rel(&cfg(), "srs/sets.json").unwrap(), "srs/sets.json");
+        assert_eq!(desc_rel(&cfg(), "  srs/extra.json ").unwrap(), "srs/extra.json");
+    }
+
+    /// `file` 会被拼进路径后**写回**，所以路径穿越必须在入口就拒掉 ——
+    /// `../config.toml` 之类写上去等于把主配置交给面板。
+    #[test]
+    fn rejects_traversal_and_undeclared_files() {
+        for bad in [
+            "../config.toml",
+            "srs/../config.toml",
+            "/etc/passwd",
+            "srs/other.json",
+            "",
+            "   ",
+        ] {
+            assert!(desc_rel(&cfg(), bad).is_err(), "{bad:?} 不该被接受");
+        }
+    }
+
+    /// 没声明任何描述文件时，任何 `file` 都进不来（别退化成「全放行」）。
+    #[test]
+    fn empty_srs_config_accepts_nothing() {
+        let c = RulesCfg::default();
+        assert!(desc_rel(&c, "srs/sets.json").is_err());
+        assert!(desc_rel(&c, "").is_err());
     }
 }
