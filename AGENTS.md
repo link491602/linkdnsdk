@@ -28,7 +28,7 @@
 
 ```bash
 cargo build --release          # 产物 target/release/dnsdk
-cargo test --release           # 86 个测试，含配置解析、截断、缓存、热点域名上限、定时更新判定
+cargo test --release           # 88 个测试，含配置解析、截断、缓存、热点域名上限、定时更新判定
 ```
 
 改了两个内嵌页面（`assets/index.html`、`assets/logs.html`）后，除了 `cargo build` 还建议校验 JS 语法

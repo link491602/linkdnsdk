@@ -777,10 +777,11 @@
           <th style="width:96px">自动更新</th>
           <th style="width:88px">间隔(h)</th>
           <th class="num" style="width:56px"></th>
+          <th class="num" style="width:56px"></th>
         </tr>
       </thead><tbody></tbody></table></div>
       <div class="pad" style="padding-top:0">
-        <span class="hint">这里的「启用」写回 <span class="mono">config.json</span> 的 <span class="mono">enabled</span>（停用后整份不参与匹配）；「更新」下载后<b>先校验能解析出规则</b>才覆盖 <span class="mono">{id}.rules</span>，上游返回错误页时原文件一个字节不动。</span>
+        <span class="hint">这里的「启用」写回 <span class="mono">config.json</span> 的 <span class="mono">enabled</span>（停用后整份不参与匹配）；「更新」下载后<b>先校验能解析出规则</b>才覆盖 <span class="mono">{id}.rules</span>，上游返回错误页时原文件一个字节不动。「编辑」可以改名称与 <span class="mono">url</span>。</span>
       </div>
     </div>
   </section>
@@ -912,6 +913,37 @@
     <div class="modal-f">
       <button class="btn" id="fCancel">取消</button>
       <button class="btn primary" id="fSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-back" id="aBack">
+  <div class="modal form" role="dialog" aria-modal="true" aria-labelledby="aTitle">
+    <h3 id="aTitle">编辑 AdGuard 订阅</h3>
+    <div class="fgrid">
+      <label class="wide">名称
+        <input type="text" id="aName" placeholder="显示在列表里" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="wide">清单网址（URL）
+        <input type="text" id="aUrl" placeholder="https://… 留空 = 只用本地文件，不下载" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="frow">
+        <label class="fnum">更新间隔（小时）
+          <input type="number" id="aInterval" min="1" max="720" step="1" value="24">
+        </label>
+        <div class="fsw"><span>自动更新</span>
+          <button class="sw mini" id="aAuto" type="button" role="switch" aria-checked="false"><span class="track"></span></button>
+        </div>
+        <div class="fsw"><span>启用</span>
+          <button class="sw mini" id="aEnabled" type="button" role="switch" aria-checked="true"><span class="track"></span></button>
+        </div>
+      </div>
+    </div>
+    <p class="fhint" id="aHint"></p>
+    <div class="modal-f">
+      <button class="btn" id="aCancel">取消</button>
+      <button class="btn" id="aSaveAndUpdate">保存并更新</button>
+      <button class="btn primary" id="aSave">保存</button>
     </div>
   </div>
 </div>
@@ -1464,6 +1496,7 @@ function renderAdg(sets) {
         (s.auto_update ? "点击关闭自动更新" : "点击开启自动更新") + '" aria-label="自动更新开关"><span class="track"></span></button></td>' +
       '<td><input type="number" min="1" max="720" step="1" data-act="interval" value="' +
         (s.update_interval_hours || 24) + '"></td>' +
+      '<td class="num"><button class="btn ghost" data-act="edit">编辑</button></td>' +
       '<td class="num"><button class="btn ghost" data-act="update">更新</button></td>' +
       "</tr>";
   }).join("");
@@ -1475,6 +1508,7 @@ $("adg").addEventListener("click", async function (e) {
   var s = ADG_SETS[+btn.closest("tr").dataset.i];
   if (!s) return;
   var act = btn.dataset.act;
+  if (act === "edit") { openAdgForm(s); return; }
   btn.disabled = true;
   try {
     if (act === "update") {
@@ -1520,6 +1554,89 @@ $("adg").addEventListener("change", async function (e) {
   }
 });
 
+/* ---------------- AdGuard 编辑表单 ----------------
+   id 不在可改范围：它同时是本地文件名 {id}.rules，改它等于把已有文件丢在半路。
+   要换规则源就改 url。 */
+var AF = { id: "", orig: null };
+
+function openAdgForm(s) {
+  AF = { id: s.id, orig: s };
+  $("aName").value = s.name || "";
+  $("aUrl").value = s.url || "";
+  $("aInterval").value = s.update_interval_hours || 24;
+  setSw($("aAuto"), s.auto_update);
+  setSw($("aEnabled"), s.enabled);
+  $("aHint").className = "fhint";
+  $("aHint").innerHTML =
+    "改动写回 <span class=\"mono\">data/adguard/config.json</span>。" +
+    "<b>改 URL 不会自动下载</b> —— 点「保存并更新」，或回到列表点「更新」。" +
+    "<br>清单格式只认 <span class=\"mono\">||domain^</span> / <span class=\"mono\">/正则/</span> / 裸域名；" +
+    "mosdns 那种 <span class=\"mono\">domain:xxx</span> 一行都解析不出来，会被拒绝覆盖。";
+  $("aBack").classList.add("on");
+  $("aName").focus();
+}
+
+function closeAdgForm() { $("aBack").classList.remove("on"); }
+
+$("aCancel").onclick = closeAdgForm;
+$("aBack").onclick = function (e) { if (e.target === $("aBack")) closeAdgForm(); };
+$("aAuto").onclick = function () { setSw($("aAuto"), !getSw($("aAuto"))); };
+$("aEnabled").onclick = function () { setSw($("aEnabled"), !getSw($("aEnabled"))); };
+
+async function submitAdg(btn, thenUpdate) {
+  var o = AF.orig || {};
+  var payload = { op: "set", id: AF.id };
+  var name = $("aName").value.trim();
+  var url = $("aUrl").value.trim();
+  var iv = parseInt($("aInterval").value, 10) || 24;
+  // 只提交真的变了的字段：`enabled` 一变后端就要重载规则（顺带清空 DNS 缓存），
+  // 光改个名字不该付这个代价。
+  if (name !== (o.name || "")) payload.name = name;
+  if (url !== (o.url || "")) payload.url = url;
+  if (iv !== (o.update_interval_hours || 24)) payload.update_interval_hours = iv;
+  if (getSw($("aAuto")) !== !!o.auto_update) payload.auto_update = getSw($("aAuto"));
+  if (getSw($("aEnabled")) !== !!o.enabled) payload.enabled = getSw($("aEnabled"));
+  if (Object.keys(payload).length === 2) { closeAdgForm(); return; } // 什么都没改
+
+  var label = name || o.name;
+  var old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = thenUpdate ? "保存并更新中…" : "保存中…";
+  try {
+    await postJSON("/api/adguard", payload);
+  } catch (err) {
+    $("aHint").className = "fhint err";
+    $("aHint").textContent = "保存失败：" + err.message;
+    btn.disabled = false;
+    btn.textContent = old;
+    return;
+  }
+  await pollRest();
+  if (!thenUpdate) {
+    toast("已保存 " + label, "okm");
+    closeAdgForm();
+    btn.disabled = false;
+    btn.textContent = old;
+    return;
+  }
+  try {
+    var d = await postJSON("/api/adguard", { op: "update", id: AF.id });
+    toast("已保存并更新 " + label + " · " + full(d.rule_count) + " 条", "okm");
+    closeAdgForm();
+  } catch (err) {
+    // 保存已经成功了，这里只是下载/校验没过 —— 提示要分开说，否则会让人以为
+    // url 没写进去，再点一次「保存」还是同样的错。
+    $("aHint").className = "fhint err";
+    $("aHint").textContent = "已保存，但更新失败：" + err.message;
+    await pollRest();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+$("aSave").onclick = function () { submitAdg(this, false); };
+$("aSaveAndUpdate").onclick = function () { submitAdg(this, true); };
+
 /* ---------------- rule-set editor ---------------- */
 var F = { mode: "add", file: "", name: "" };
 
@@ -1564,7 +1681,9 @@ function closeSrsForm() { $("fBack").classList.remove("on"); }
 $("fCancel").onclick = closeSrsForm;
 $("fBack").onclick = function (e) { if (e.target === $("fBack")) closeSrsForm(); };
 document.addEventListener("keydown", function (e) {
-  if (e.key === "Escape" && $("fBack").classList.contains("on")) closeSrsForm();
+  if (e.key !== "Escape") return;
+  if ($("aBack").classList.contains("on")) closeAdgForm();
+  else if ($("fBack").classList.contains("on")) closeSrsForm();
 });
 $("fAuto").onclick = function () { setSw($("fAuto"), !getSw($("fAuto"))); };
 $("fEnabled").onclick = function () { setSw($("fEnabled"), !getSw($("fEnabled"))); };

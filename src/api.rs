@@ -970,7 +970,7 @@ fn install_adguard_rules(dir: &std::path::Path, id: &str, bytes: &[u8]) -> Resul
         .map_err(|e| format!("下载的规则不是有效 UTF-8 文本（已保留原文件）: {e}"))?;
     let count = crate::rules::count_adguard_rules(text);
     if count == 0 {
-        return Err("下载的规则里没有一条能解析（已保留原文件）".into());
+        return Err(adguard_zero_reason(text));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     relax_data_dir(dir);
@@ -980,6 +980,46 @@ fn install_adguard_rules(dir: &std::path::Path, id: &str, bytes: &[u8]) -> Resul
     let tmp = std::path::PathBuf::from(tmp_os);
     std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     Ok(Staged { tmp, dst, count })
+}
+
+/// 一条规则都解析不出来时，尽量说清「为什么」。
+///
+/// 最常见的两种错法，光说「没有一条能解析」会让人以为是网络问题：
+///
+/// - 把 **mosdns 格式**的清单（`domain:xxx` / `full:xxx`）填进 URL。AdGuard
+///   解析器只认 `||domain^`、`/正则/` 和裸域名，`domain:` 这种前缀一行都收不进去。
+/// - 整份都是 `@@||` 例外规则。这个解析器只建黑名单，没有「减去」的概念。
+fn adguard_zero_reason(text: &str) -> String {
+    let (mut mosdns, mut except, mut other) = (0usize, 0usize, 0usize);
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('!') || l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with("@@") {
+            except += 1;
+        } else if ["domain:", "full:", "keyword:", "regexp:"]
+            .iter()
+            .any(|p| l.starts_with(p))
+        {
+            mosdns += 1;
+        } else {
+            other += 1;
+        }
+    }
+    if mosdns > 0 && mosdns >= other {
+        format!(
+            "下载的是 mosdns 规则格式（{mosdns} 行 domain:/full: 之类），\
+             AdGuard 解析器只认 ||domain^、/正则/ 和裸域名，一条都收不进去。已保留原文件"
+        )
+    } else if except > 0 && other == 0 {
+        format!(
+            "下载的内容全是 @@ 例外规则（{except} 行），这里只建黑名单、没有「减去」的语义，\
+             一条都用不上。已保留原文件"
+        )
+    } else {
+        "下载的规则里没有一条能解析（已保留原文件）".into()
+    }
 }
 
 /// 下载并落地一条 AdGuard 订阅，**不 reload**。
@@ -1051,7 +1091,10 @@ async fn adguard_action(engine: &Arc<Engine>, body: &[u8]) -> Result<Value, Stri
     }
 }
 
-/// 改写一条 AdGuard 条目的开关 / 自动更新 / 间隔，其余字段原样保留。
+/// 改写一条 AdGuard 条目的名称 / URL / 开关 / 自动更新 / 间隔，其余字段原样保留。
+///
+/// `id` 不在可改范围内：它同时是本地文件名（`{id}.rules`），改它等于把已有文件
+/// 丢在半路。要「换一个规则源」就改 `url`，别新建 id。
 fn set_adguard_flags(cfg: &crate::config::RulesCfg, id: &str, v: &Value) -> Result<(), String> {
     let path = adguard_cfg_path(cfg).ok_or("未配置 adguard_dir")?;
     let mut arr = read_adguard_desc(cfg)?;
@@ -1061,6 +1104,24 @@ fn set_adguard_flags(cfg: &crate::config::RulesCfg, id: &str, v: &Value) -> Resu
             continue;
         }
         hit = true;
+        // 名称与 URL 是编辑表单能改的字段。`id` 永远不动 —— 它同时是本地
+        // 文件名（`{id}.rules`），改它等于把已有文件丢在半路。
+        if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
+            let n = n.trim();
+            if n.is_empty() {
+                return Err("名称不能为空".into());
+            }
+            item["name"] = json!(n);
+        }
+        if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+            let u = u.trim();
+            // 空 = 只用本地文件（面板允许）。非空必须是 http(s)：
+            // 这里只做粗筛，真正的可达性由「更新」时那次下载回答。
+            if !u.is_empty() && !(u.starts_with("https://") || u.starts_with("http://")) {
+                return Err(format!("URL 只支持 http(s)：{u}"));
+            }
+            item["url"] = json!(u);
+        }
         for k in ["enabled", "auto_update"] {
             if let Some(b) = v.get(k).and_then(|x| x.as_bool()) {
                 item[k] = json!(b);
@@ -2242,6 +2303,84 @@ mod adguard_desc_tests {
         // 不存在的 id 要报错，而不是静默写一遍。
         assert!(set_adguard_flags(&cfg, "nope", &serde_json::json!({"enabled": true})).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 编辑表单能改名称与 URL，但 `id` 永远不动（它同时是本地文件名）。
+    #[test]
+    fn edit_accepts_name_and_url_but_never_id() {
+        let dir = std::env::temp_dir().join(format!("dnsdk-adgedit-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("adguard")).unwrap();
+        let cfg = cfg_in(&dir);
+        let path = dir.join("adguard/config.json");
+        let id = "259df415-0000-0000-0000-000000000000";
+        std::fs::write(
+            &path,
+            format!(
+                r#"[{{"id":"{id}","name":"httpdns","url":"https://old.example/a.txt",
+                     "enabled":true,"auto_update":false,"update_interval_hours":24,
+                     "rule_count":95,"last_updated":"2026-10-15T07:08:34+08:00"}}]"#
+            ),
+        )
+        .unwrap();
+
+        set_adguard_flags(
+            &cfg,
+            id,
+            &serde_json::json!({
+                "name": " 我的 httpdns ",
+                "url": " https://raw.example.com/custom/httpdns.txt ",
+                // 想改 id 也不认：字段被忽略，条目 id 保持不变。
+                "id": "evil",
+            }),
+        )
+        .expect("改名改 url");
+        let got = read_adguard_desc(&cfg).unwrap();
+        assert_eq!(got[0]["name"], serde_json::json!("我的 httpdns"), "名称要去首尾空白");
+        assert_eq!(
+            got[0]["url"],
+            serde_json::json!("https://raw.example.com/custom/httpdns.txt")
+        );
+        assert_eq!(got[0]["id"], serde_json::json!(id), "id 不该被改掉");
+        assert_eq!(got[0]["rule_count"], serde_json::json!(95), "别的字段不该被碰");
+
+        // 空名称、非 http(s) 的 URL 都要在落盘前拒掉，原文件保持不动。
+        for bad in [
+            serde_json::json!({"name": "   "}),
+            serde_json::json!({"url": "ftp://x/y.txt"}),
+            serde_json::json!({"url": "raw.example.com/x.txt"}),
+        ] {
+            assert!(set_adguard_flags(&cfg, id, &bad).is_err(), "{bad} 该被拒绝");
+        }
+        let after = read_adguard_desc(&cfg).unwrap();
+        assert_eq!(after[0]["name"], serde_json::json!("我的 httpdns"));
+        assert_eq!(
+            after[0]["url"],
+            serde_json::json!("https://raw.example.com/custom/httpdns.txt")
+        );
+
+        // 空 URL 是合法的：只用本地文件，不再下载。
+        set_adguard_flags(&cfg, id, &serde_json::json!({"url": ""})).expect("清空 url");
+        assert_eq!(read_adguard_desc(&cfg).unwrap()[0]["url"], serde_json::json!(""));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 一条都解析不出来时，错误信息要点明「格式不对」，别让人以为是网络问题。
+    #[test]
+    fn zero_rule_reason_names_the_likely_cause() {
+        use super::adguard_zero_reason;
+
+        let mosdns = "domain:httpdns.bilivideo.com\nfull:api.example.com\n";
+        let msg = adguard_zero_reason(mosdns);
+        assert!(msg.contains("mosdns 规则格式"), "{msg}");
+        assert!(msg.contains("||domain^"), "要给出正确写法: {msg}");
+
+        let except = "@@||a.example^\n@@||b.example^\n";
+        let msg = adguard_zero_reason(except);
+        assert!(msg.contains("@@ 例外"), "{msg}");
+
+        // 说不清就退回通用文案，别瞎猜。
+        assert!(adguard_zero_reason("garbage\n").contains("没有一条能解析"));
     }
 }
 
