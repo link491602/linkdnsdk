@@ -1053,7 +1053,7 @@ git push origin v0.1.26
 
 ## 附：变更记录
 
-完整历史见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **0.1.21**。
+完整历史见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **0.1.26**。
 
 ---
 

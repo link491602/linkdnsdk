@@ -4,7 +4,7 @@
 
 ---
 
-## 未发布（2026-12-12）
+## 0.1.26（2026-12-12）
 
 **按两份外部审查（`docs/review-2026-12-11.md`、`docs/review-2026-12-12.md`）
 修掉了「升级失败 → 整机断网」这条链路上的四个环节，并加固了 `.srs` 解析器与
@@ -12,6 +12,102 @@
 规则集定时更新，最后把 AdGuard 订阅也接进同一套定时任务，再按第三轮审查
 （`docs/review-2026-12-12-r3.md`）修掉 6 处必修项。** 核心解析逻辑未动，
 100 个单元测试、clippy 全部通过，二进制 5,181,664 → 5,281,072 字节。
+
+同期完成的「查询日志虚拟滚动」（见文末小节）一并随本版发布——它在 v0.1.25
+之后、审查修复之前就已经写完，一直没有单独发版。
+
+### 第一轮：修掉「升级失败 → 整机断网」（2026-12-12）
+
+1. **回退链补上 `bootstrap`。** `install.sh` / `uninstall.sh` 恢复 mosdns 时只做了
+   `enable` + `kickstart`，但 `bootout` 早已把 job 从 domain 移除，`kickstart` 报
+   `Could not find service` 又被 `|| true` 吞掉，`enable` 也只清 disabled 标记、
+   不会加载 job。结果脚本打印「已回退」，实际两个服务都没在跑。现在补
+   `bootstrap`，并等到 `launchctl print` 里真的出现 `pid =` 才敢报成功。
+   mosdns 的 plist 是 `RunAtLoad=false`，所以 `bootstrap` 后还要再 `kickstart` 一次。
+
+2. **安装顺序重排：先准备，后切换。** 原来是「先停 mosdns、再装」，中间任何一步
+   失败（磁盘满、权限错、数据下载失败）都会留下两个服务都没起来的状态。现在
+   所有可能失败的准备工作（写配置、初始化数据、`dnsdk.new`、装 plist）都在停
+   服务之前完成，切换阶段从 `trap ... ERR` 开始，任何失败统一走回退。
+
+3. **就绪检测改为「进程活着 + :53 真在监听」。** 原来 grep 整份日志里的
+   `api listening`，而日志跨运行追加，新进程启动失败也会立刻命中旧行，从而误判
+   成功、跳过回退。而且 `api listening` 只证明控制口在听。现在用 `launchctl print`
+   取 pid，再用 `dig +time=1 +tries=1 @127.0.0.1 <name>` 发一次真查询确认服务能力
+   （不用 `lsof`：普通用户看不到 root 进程的 socket，判据太脆）。
+
+4. **主入口 bind 失败不再静默降级。** `spawn_udp` / `spawn_tcp` 原来失败只打
+   WARN，只有「全部端口都失败」才退出。于是存在「API 正常、面板能开、`:53`
+   没绑上」的假活状态。现在主入口 UDP 全失败直接 `exit(4)`；TCP 部分失败记
+   ERROR 但继续（DNS 主要走 UDP，为此拒启动反而更糟）。`ready:` 日志写明
+   `udp N/M tcp N/M`。
+
+5. **规则文件坏了不再让进程起不来。** `load_store` 对单个 `.srs` / `geoip_cn` /
+   `direct_ip` / `hosts` 加载失败改为记 ERROR + 跳过该文件，汇总在
+   `LoadReport::skipped` 里由启动日志再报一次。原则：**配置错 fail-fast，数据错
+   降级运行**——少一个规则集远好于整机没有解析器（后者会让 launchd 反复拉起、
+   反复退出，只能进系统手动恢复）。配置文件本身（`config.toml`、`srs/*.json`
+   描述符）仍然致命。
+
+6. **`cache.dump` 删除时机修正。** 原来在 `bootout` 之前删，旧进程收到 SIGTERM
+   后退出时又把它写了回来，注释里「必须清掉旧缓存」的意图落空。现在先停进程、
+   轮询等它真的消失，再删。
+
+7. **隐私文件权限收紧。** `state/` 下是完整的上网域名画像（日志、缓存、
+   `gen/*.txt` 学习列表），原来 0644，本机任何用户都能 `cat`。现在进程入口设
+   `umask(077)`，`install.sh` 另做一次 `chmod 0700 state` + `chmod -R go-rwx`
+   兜底（rsync 复制来的旧文件不受 umask 影响）；`config.toml` 改 0640。
+
+8. **饼图口径写清楚。** 原来标题叫「分流结果统计」、中心写「总计」，但 `by_mark`
+   只统计经过 `finish()` 的路径，缓存命中 / 拦截 / 无应答都不计入——实测
+   `total=6828` 而饼图只有 `801`，读者会以为统计坏了。现在标题改为「首次解析
+   结果分布」，下方显式写出「另有 N 次未计入：缓存命中 · 拦截 · 无应答」。
+
+9. **`uninstall.sh` 的验证提示改对了。** 原来提示 `curl /api/v1/audit/status`，
+   该端点不存在，改为 `dig` + `lsof`。
+
+10. **`.srs` 解析器加固。** 三处硬伤，都在唯一解析第三方二进制的入口上：
+
+    - `Cur::take` 用 `self.pos + n > self.buf.len()` 做越界检查，而 `n` 来自
+      uvarint 可达 `u64::MAX`。release 构建 `panic = "abort"` 且未开
+      `overflow-checks`，加法会回绕成一个小数绕过检查，随后切片索引 panic 直接
+      abort 进程。改为 `checked_add` + `filter`。
+    - `slice_u64` 里 `Vec::with_capacity(n)` 没有任何上限，畸形文件一句
+      `uvarint` 就能要求 TB 级内存。改为先按剩余长度限幅，超限**报错**而不是
+      静默截断（截断会解析出"看起来正常但内容错"的规则集）。
+    - 解压用 `read_to_end` 无上限，几 KB 的 zlib 流可以膨胀到几十 GB 把 root
+      进程 OOM。现在压缩文件先看大小（上限 128 MB），解压输出用
+      `Read::take(256 MB)` 硬截，读满即判定为可疑并报错。
+    - 顺带把 `slice_u16` 的 `n * 2` 改成 `checked_mul`，外层 `rule_count`
+      也按剩余字节数限幅。
+
+11. **在线更新改为「临时文件 → 校验 → rename」。** 原来 `download()` 之后直接
+    `fs::write(目标)`，再 `srs::load(...).unwrap_or(0)` —— 上游返回 502 页面、
+    CDN 劫持页或半截文件时，好文件被永久覆盖，而且 `load_store` 会让进程在下次
+    启动时 `exit(3)`。现在写 `<file>.new`，`srs` 查魔数并能完整解析、文本查非空
+    且不含 `<html`，通过才 rename 覆盖；任何一步失败都删掉临时文件、原文件不动。
+    `download()` 同时加了 128 MB 响应上限（`content_length` 粗判 + 逐块累计）。
+
+12. **`files` 路径限定在 `srs/` 下。** 在线更新会直接覆盖目标文件，原来只拒绝
+    绝对路径和 `..`，所以 `files: "rule/whitelist.txt"` 是合法的 —— 一次误配或
+    恶意请求就能把手工维护的白名单冲掉，而且不会报错，只会静默走错线路。
+
+13. **日志 90 天轮转改用显式时间戳。** 原来拿 `metadata.modified()` 当文件年龄，
+    而活跃日志每写一行 mtime 就刷新，`age >= 90 天` 永远不成立，实际只有 32 MB
+    体积兜底在起作用。旧单元测试用 `utimes` 把 mtime 拨回 100 天前才让它变绿，
+    恰好掩盖了这个差异。现在落一个 `<log>.since` 记首次写入时间，轮转时重置；
+    首次迁移时用 `created()` 兜底。没有直接依赖 `created()` 是因为它在 Linux 上
+    读的是 `statx` 的 btime，不少文件系统（容器里的 overlayfs 等）不提供、返回
+    `Unsupported`；macOS 上又无法在测试里伪造 birthtime —— 既不可移植也不可测。
+
+14. **网卡指纹改为排序后 hash，并排除虚拟接口。** 原来按 `getifaddrs` 的返回
+    顺序逐个 hash，接口增删时顺序变化会产生不同指纹；而且把 `awdl*`（AirDrop，
+    随用随起）、`utun*`（sing-box 自己的 TUN）、`bridge*`、`anpi*` 全算了进去。
+    后果是 AWDL 启停或 sing-box 重启都会触发「网络变化」→ 重建境外 DoH 连接池
+    → 丢掉已建立的 TLS 会话与 HTTP/2 连接。现在收集后排序再 hash，并按前缀
+    排除虚拟接口。
+
+---
 
 ### 第二轮：按评估报告修正（2026-12-12）
 
@@ -156,100 +252,7 @@
     不加只会得到 Permission denied），并删掉「若报 Permission denied，确认以
     root 运行」那句误导 —— 0700 是故意的，不是装错了。
 
-### 第一轮：修掉「升级失败 → 整机断网」（2026-12-12）
-
-1. **回退链补上 `bootstrap`。** `install.sh` / `uninstall.sh` 恢复 mosdns 时只做了
-   `enable` + `kickstart`，但 `bootout` 早已把 job 从 domain 移除，`kickstart` 报
-   `Could not find service` 又被 `|| true` 吞掉，`enable` 也只清 disabled 标记、
-   不会加载 job。结果脚本打印「已回退」，实际两个服务都没在跑。现在补
-   `bootstrap`，并等到 `launchctl print` 里真的出现 `pid =` 才敢报成功。
-   mosdns 的 plist 是 `RunAtLoad=false`，所以 `bootstrap` 后还要再 `kickstart` 一次。
-
-2. **安装顺序重排：先准备，后切换。** 原来是「先停 mosdns、再装」，中间任何一步
-   失败（磁盘满、权限错、数据下载失败）都会留下两个服务都没起来的状态。现在
-   所有可能失败的准备工作（写配置、初始化数据、`dnsdk.new`、装 plist）都在停
-   服务之前完成，切换阶段从 `trap ... ERR` 开始，任何失败统一走回退。
-
-3. **就绪检测改为「进程活着 + :53 真在监听」。** 原来 grep 整份日志里的
-   `api listening`，而日志跨运行追加，新进程启动失败也会立刻命中旧行，从而误判
-   成功、跳过回退。而且 `api listening` 只证明控制口在听。现在用 `launchctl print`
-   取 pid，再用 `dig +time=1 +tries=1 @127.0.0.1 <name>` 发一次真查询确认服务能力
-   （不用 `lsof`：普通用户看不到 root 进程的 socket，判据太脆）。
-
-4. **主入口 bind 失败不再静默降级。** `spawn_udp` / `spawn_tcp` 原来失败只打
-   WARN，只有「全部端口都失败」才退出。于是存在「API 正常、面板能开、`:53`
-   没绑上」的假活状态。现在主入口 UDP 全失败直接 `exit(4)`；TCP 部分失败记
-   ERROR 但继续（DNS 主要走 UDP，为此拒启动反而更糟）。`ready:` 日志写明
-   `udp N/M tcp N/M`。
-
-5. **规则文件坏了不再让进程起不来。** `load_store` 对单个 `.srs` / `geoip_cn` /
-   `direct_ip` / `hosts` 加载失败改为记 ERROR + 跳过该文件，汇总在
-   `LoadReport::skipped` 里由启动日志再报一次。原则：**配置错 fail-fast，数据错
-   降级运行**——少一个规则集远好于整机没有解析器（后者会让 launchd 反复拉起、
-   反复退出，只能进系统手动恢复）。配置文件本身（`config.toml`、`srs/*.json`
-   描述符）仍然致命。
-
-6. **`cache.dump` 删除时机修正。** 原来在 `bootout` 之前删，旧进程收到 SIGTERM
-   后退出时又把它写了回来，注释里「必须清掉旧缓存」的意图落空。现在先停进程、
-   轮询等它真的消失，再删。
-
-7. **隐私文件权限收紧。** `state/` 下是完整的上网域名画像（日志、缓存、
-   `gen/*.txt` 学习列表），原来 0644，本机任何用户都能 `cat`。现在进程入口设
-   `umask(077)`，`install.sh` 另做一次 `chmod 0700 state` + `chmod -R go-rwx`
-   兜底（rsync 复制来的旧文件不受 umask 影响）；`config.toml` 改 0640。
-
-8. **饼图口径写清楚。** 原来标题叫「分流结果统计」、中心写「总计」，但 `by_mark`
-   只统计经过 `finish()` 的路径，缓存命中 / 拦截 / 无应答都不计入——实测
-   `total=6828` 而饼图只有 `801`，读者会以为统计坏了。现在标题改为「首次解析
-   结果分布」，下方显式写出「另有 N 次未计入：缓存命中 · 拦截 · 无应答」。
-
-9. **`uninstall.sh` 的验证提示改对了。** 原来提示 `curl /api/v1/audit/status`，
-   该端点不存在，改为 `dig` + `lsof`。
-
-10. **`.srs` 解析器加固。** 三处硬伤，都在唯一解析第三方二进制的入口上：
-
-    - `Cur::take` 用 `self.pos + n > self.buf.len()` 做越界检查，而 `n` 来自
-      uvarint 可达 `u64::MAX`。release 构建 `panic = "abort"` 且未开
-      `overflow-checks`，加法会回绕成一个小数绕过检查，随后切片索引 panic 直接
-      abort 进程。改为 `checked_add` + `filter`。
-    - `slice_u64` 里 `Vec::with_capacity(n)` 没有任何上限，畸形文件一句
-      `uvarint` 就能要求 TB 级内存。改为先按剩余长度限幅，超限**报错**而不是
-      静默截断（截断会解析出"看起来正常但内容错"的规则集）。
-    - 解压用 `read_to_end` 无上限，几 KB 的 zlib 流可以膨胀到几十 GB 把 root
-      进程 OOM。现在压缩文件先看大小（上限 128 MB），解压输出用
-      `Read::take(256 MB)` 硬截，读满即判定为可疑并报错。
-    - 顺带把 `slice_u16` 的 `n * 2` 改成 `checked_mul`，外层 `rule_count`
-      也按剩余字节数限幅。
-
-11. **在线更新改为「临时文件 → 校验 → rename」。** 原来 `download()` 之后直接
-    `fs::write(目标)`，再 `srs::load(...).unwrap_or(0)` —— 上游返回 502 页面、
-    CDN 劫持页或半截文件时，好文件被永久覆盖，而且 `load_store` 会让进程在下次
-    启动时 `exit(3)`。现在写 `<file>.new`，`srs` 查魔数并能完整解析、文本查非空
-    且不含 `<html`，通过才 rename 覆盖；任何一步失败都删掉临时文件、原文件不动。
-    `download()` 同时加了 128 MB 响应上限（`content_length` 粗判 + 逐块累计）。
-
-12. **`files` 路径限定在 `srs/` 下。** 在线更新会直接覆盖目标文件，原来只拒绝
-    绝对路径和 `..`，所以 `files: "rule/whitelist.txt"` 是合法的 —— 一次误配或
-    恶意请求就能把手工维护的白名单冲掉，而且不会报错，只会静默走错线路。
-
-13. **日志 90 天轮转改用显式时间戳。** 原来拿 `metadata.modified()` 当文件年龄，
-    而活跃日志每写一行 mtime 就刷新，`age >= 90 天` 永远不成立，实际只有 32 MB
-    体积兜底在起作用。旧单元测试用 `utimes` 把 mtime 拨回 100 天前才让它变绿，
-    恰好掩盖了这个差异。现在落一个 `<log>.since` 记首次写入时间，轮转时重置；
-    首次迁移时用 `created()` 兜底。没有直接依赖 `created()` 是因为它在 Linux 上
-    读的是 `statx` 的 btime，不少文件系统（容器里的 overlayfs 等）不提供、返回
-    `Unsupported`；macOS 上又无法在测试里伪造 birthtime —— 既不可移植也不可测。
-
-14. **网卡指纹改为排序后 hash，并排除虚拟接口。** 原来按 `getifaddrs` 的返回
-    顺序逐个 hash，接口增删时顺序变化会产生不同指纹；而且把 `awdl*`（AirDrop，
-    随用随起）、`utun*`（sing-box 自己的 TUN）、`bridge*`、`anpi*` 全算了进去。
-    后果是 AWDL 启停或 sing-box 重启都会触发「网络变化」→ 重建境外 DoH 连接池
-    → 丢掉已建立的 TLS 会话与 HTTP/2 连接。现在收集后排序再 hash，并按前缀
-    排除虚拟接口。
-
----
-
-## 未发布（2026-12-11）
+### 查询日志虚拟滚动（2026-12-11，随本版一起发布）
 
 **查询日志改为窗口化渲染，5000 行的 DOM 从 9.5 万个节点降到 800 个；两个页面的
 请求都加了中断与超时。** 界面外观逐像素未变（截图比对差异仅 177 字节，来自页头
